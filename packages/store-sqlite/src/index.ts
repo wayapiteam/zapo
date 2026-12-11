@@ -30,3 +30,11 @@ export {
     type WaSqliteStoreConfig,
     type WaSqliteStoreResult
 } from './createSqliteStore'
+export {
+    exportSqliteSession,
+    importSqliteSession,
+    WaSqliteSessionConflictError,
+    type WaSqliteSerializedValue,
+    type WaSqliteSessionImportOptions,
+    type WaSqliteSessionSnapshot
+} from './session-transfer'
