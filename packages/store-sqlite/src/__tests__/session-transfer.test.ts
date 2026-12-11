@@ -401,6 +401,10 @@ test('round-trips every SQLite storage class exactly, including through JSON', a
                 -42,
                 'A'
             ])
+            source.run('UPDATE auth_credentials SET ab_props_version = ? WHERE session_id = ?', [
+                -1.5,
+                'A'
+            ])
 
             await importSqliteSession(dest, await exportViaJson(source, 'A'))
 
@@ -417,6 +421,13 @@ test('round-trips every SQLite storage class exactly, including through JSON', a
             assert.equal(row.me_lid, null)
             assert.equal(row.last_success_ts, Number.MAX_SAFE_INTEGER)
             assert.equal(row.props_version, -42)
+            assert.equal(
+                dest.get<Row>(
+                    'SELECT ab_props_version AS v FROM auth_credentials WHERE session_id = ?',
+                    ['A']
+                )?.v,
+                -1.5
+            )
         },
         { destDomains: [] }
     )
@@ -660,7 +671,7 @@ test('rejects excluded or unknown tables, unknown columns and malformed snapshot
                         { ...authRow, 'x" ) ; DROP TABLE auth_credentials; --': 1 }
                     ])
                 ),
-                /unknown column/
+                /invalid column name/
             )
             await assert.rejects(
                 importSqliteSession(dest, { ...snapshot, schemaVersion: 2 } as never),
@@ -699,6 +710,180 @@ test('rejects excluded or unknown tables, unknown columns and malformed snapshot
             assert.equal(totalRows(dump(dest, 'A')), 0)
             assert.deepEqual(dump(dest, 'C'), destC)
             assert.ok(tableExists(dest, 'auth_credentials'))
+        },
+        { destDomains: ALL_DOMAINS }
+    )
+})
+
+test('round-trips a multi-megabyte blob and rejects a __proto__ column', async () => {
+    await withFixture(
+        async ({ source, dest }) => {
+            seedSession(source, 'A', 1)
+            const large = new Uint8Array(8 * 1024 * 1024).map((_, index) => (index * 31) & 0xff)
+            source.run('UPDATE auth_credentials SET routing_info = ? WHERE session_id = ?', [
+                large,
+                'A'
+            ])
+            const snapshot = await exportViaJson(source, 'A')
+
+            await importSqliteSession(dest, snapshot)
+            const row = dest.get<Row>(
+                'SELECT routing_info FROM auth_credentials WHERE session_id = ?',
+                ['A']
+            )
+            assert.ok(row?.routing_info instanceof Uint8Array)
+            assert.deepEqual(new Uint8Array(row.routing_info), large)
+
+            const hostile = JSON.parse(
+                '{"schemaVersion":1,"sessionId":"Z","tables":{"signal_meta":[{"session_id":"Z","__proto__":null}]}}'
+            ) as WaSqliteSessionSnapshot
+            await assert.rejects(importSqliteSession(dest, hostile), /invalid column name/)
+            assert.equal(({} as Row).session_id, undefined)
+            assert.equal(totalRows(dump(dest, 'Z')), 0)
+        },
+        { destDomains: [] }
+    )
+})
+
+test('a refused import leaves the destination file untouched', async () => {
+    await withFixture(
+        async ({ source, dest }) => {
+            seedSession(source, 'A', 10)
+            insert(dest, 'auth_credentials', {
+                session_id: 'A',
+                noise_pub_key: bytes(32, 1),
+                noise_priv_key: bytes(32, 2),
+                registration_id: 1,
+                identity_pub_key: bytes(33, 3),
+                identity_priv_key: bytes(32, 4),
+                signed_prekey_id: 1,
+                signed_prekey_pub_key: bytes(33, 5),
+                signed_prekey_priv_key: bytes(32, 6),
+                signed_prekey_signature: bytes(64, 7),
+                adv_secret_key: bytes(32, 8)
+            })
+            const snapshot = await exportViaJson(source, 'A')
+            // The destination only knows the auth and signal domains: the conflict must be reported
+            // before the group/device migrations of the snapshot would create their tables.
+            assert.equal(tableExists(dest, 'group_participants_cache'), false)
+
+            await assert.rejects(importSqliteSession(dest, snapshot), (error) => {
+                assert.ok(error instanceof WaSqliteSessionConflictError)
+                assert.equal(error.code, 'WA_SQLITE_SESSION_CONFLICT')
+                return true
+            })
+            assert.equal(tableExists(dest, 'group_participants_cache'), false)
+            assert.equal(tableExists(dest, 'device_list_cache'), false)
+        },
+        { destDomains: ['auth', 'signal'] }
+    )
+})
+
+test('refuses a snapshot without rows, so overwrite can never wipe a session with it', async () => {
+    await withFixture(
+        async ({ dest }) => {
+            seedSession(dest, 'A', 99)
+            const destA = dump(dest, 'A')
+            for (const tables of [
+                {},
+                { auth_credentials: [] }
+            ] as WaSqliteSessionSnapshot['tables'][]) {
+                await assert.rejects(
+                    importSqliteSession(
+                        dest,
+                        { schemaVersion: 1, sessionId: 'A', tables },
+                        { overwrite: true }
+                    ),
+                    /no rows for session "A"/
+                )
+            }
+            assert.deepEqual(dump(dest, 'A'), destA)
+        },
+        { sourceDomains: null, destDomains: ALL_DOMAINS }
+    )
+})
+
+test('rejects malformed rows, markers and integers cheaply and before any migration', async () => {
+    await withFixture(
+        async ({ source, dest }) => {
+            seedSession(source, 'A', 10)
+            const snapshot = await exportViaJson(source, 'A')
+            const authRow = snapshot.tables.auth_credentials[0]
+            const withAuth = (rows: unknown): WaSqliteSessionSnapshot =>
+                ({
+                    ...snapshot,
+                    tables: { auth_credentials: rows }
+                }) as unknown as WaSqliteSessionSnapshot
+            const bigint = (value: string): Row => ({ $type: 'bigint', value })
+
+            await assert.rejects(
+                importSqliteSession(
+                    dest,
+                    withAuth([authRow, { session_id: 'A', registration_id: 1 }])
+                ),
+                /rows with different columns/
+            )
+            const started = Date.now()
+            for (const value of [
+                '0'.repeat(1_000_000) + '1',
+                '9'.repeat(1_000_000),
+                '007',
+                '-',
+                ''
+            ]) {
+                await assert.rejects(
+                    importSqliteSession(
+                        dest,
+                        withAuth([{ ...authRow, account_creation_ts: bigint(value) }])
+                    ),
+                    /unsupported value/
+                )
+            }
+            assert.ok(Date.now() - started < 1_000, 'oversized integers must be rejected at once')
+            await assert.rejects(
+                importSqliteSession(
+                    dest,
+                    withAuth([
+                        { ...authRow, platform: { $type: 'blob', base64: 'AAAA', then: null } }
+                    ])
+                ),
+                /unsupported value/
+            )
+            await assert.rejects(
+                importSqliteSession(
+                    dest,
+                    withAuth([{ ...authRow, account_creation_ts: { ...bigint('1'), extra: 1 } }])
+                ),
+                /unsupported value/
+            )
+            // Every rejection above happened before the destination was touched.
+            assert.equal(tableExists(dest, 'wa_migrations'), false)
+        },
+        { destDomains: null }
+    )
+})
+
+test('reads the snapshot once: a sessionId that changes between reads cannot retarget the write', async () => {
+    await withFixture(
+        async ({ source, dest }) => {
+            seedSession(source, 'A', 10)
+            seedSession(dest, 'B', 30)
+            const destB = dump(dest, 'B')
+            const snapshot = await exportViaJson(source, 'A')
+            let reads = 0
+            const shifty = {
+                schemaVersion: 1,
+                tables: snapshot.tables,
+                get sessionId(): string {
+                    reads += 1
+                    return reads <= 2 ? 'A' : 'B'
+                }
+            } as unknown as WaSqliteSessionSnapshot
+
+            await importSqliteSession(dest, shifty, { overwrite: true })
+
+            assert.deepEqual(dump(dest, 'B'), destB)
+            assert.deepEqual(dump(dest, 'A', EXPORTED_TABLES), dump(source, 'A', EXPORTED_TABLES))
         },
         { destDomains: ALL_DOMAINS }
     )

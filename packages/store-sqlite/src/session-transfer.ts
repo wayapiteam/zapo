@@ -55,8 +55,11 @@ const EXPORT_TABLES = (Object.keys(TRANSFER_POLICY) as TransferTable[]).filter(
 )
 
 const SNAPSHOT_SCHEMA_VERSION = 1
-const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
-const INTEGER_PATTERN = /^-?\d+$/
+// Flat character class: a grouped repetition overflows the regex stack on blobs of a few MiB.
+const BASE64_BODY_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/
+// At most 19 digits and no leading zeros: bounds the work done before `BigInt()` runs.
+const INTEGER_PATTERN = /^-?(?:0|[1-9]\d{0,18})$/
+const COLUMN_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 const INT64_MIN = -(2n ** 63n)
 const INT64_MAX = 2n ** 63n - 1n
 
@@ -64,6 +67,8 @@ const INT64_MAX = 2n ** 63n - 1n
  * A single SQLite cell in JSON-safe form. `TEXT` is a string, `INTEGER`/`REAL` a finite
  * number, `NULL` is `null`, `BLOB` a base64 marker, and an `INTEGER` beyond `2^53` a
  * decimal-string marker, so a snapshot survives `JSON.stringify`/`JSON.parse` unchanged.
+ * Numbers are exported only while exactly representable: an integer-valued number at or
+ * beyond `2^53` (an `INTEGER` already rounded by the driver, or a huge `REAL`) is refused.
  */
 export type WaSqliteSerializedValue =
     | null
@@ -95,6 +100,7 @@ export interface WaSqliteSessionImportOptions {
 
 /** Thrown by {@link importSqliteSession} when the destination already holds the session. */
 export class WaSqliteSessionConflictError extends Error {
+    public readonly code = 'WA_SQLITE_SESSION_CONFLICT'
     public readonly sessionId: string
     public readonly tables: readonly string[]
 
@@ -111,7 +117,13 @@ export class WaSqliteSessionConflictError extends Error {
 interface DecodedTable {
     readonly table: ExportedTable
     readonly rows: readonly Readonly<Record<string, unknown>>[]
-    readonly columns: ReadonlySet<string>
+    /** Column set shared by every row of the table (empty when the table has no rows). */
+    readonly columns: readonly string[]
+}
+
+interface DecodedSnapshot {
+    readonly sessionId: string
+    readonly tables: readonly DecodedTable[]
 }
 
 function hasOwn(target: object, key: string): boolean {
@@ -187,6 +199,10 @@ function serializeValue(table: string, column: string, value: unknown): WaSqlite
     throw new Error(`sqlite session export: ${table}.${column} holds an unsupported value type`)
 }
 
+function isCanonicalBase64(value: string): boolean {
+    return value.length % 4 === 0 && BASE64_BODY_PATTERN.test(value)
+}
+
 function deserializeValue(table: string, column: string, value: unknown): unknown {
     if (value === null || typeof value === 'string') {
         return value
@@ -198,15 +214,21 @@ function deserializeValue(table: string, column: string, value: unknown): unknow
         return value
     }
     if (isRecord(value)) {
-        if (value.$type === 'blob' && typeof value.base64 === 'string') {
-            if (!BASE64_PATTERN.test(value.base64)) {
+        if (
+            value.$type === 'blob' &&
+            typeof value.base64 === 'string' &&
+            Object.keys(value).length === 2
+        ) {
+            if (!isCanonicalBase64(value.base64)) {
                 throw new Error(`sqlite session snapshot: ${table}.${column} has invalid base64`)
             }
-            return new Uint8Array(Buffer.from(value.base64, 'base64'))
+            const decoded = Buffer.from(value.base64, 'base64')
+            return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength)
         }
         if (
             value.$type === 'bigint' &&
             typeof value.value === 'string' &&
+            Object.keys(value).length === 2 &&
             INTEGER_PATTERN.test(value.value)
         ) {
             const parsed = BigInt(value.value)
@@ -220,23 +242,23 @@ function deserializeValue(table: string, column: string, value: unknown): unknow
 
 /**
  * Validates the envelope and decodes every cell. Pure: touches no database, so a bad
- * snapshot is rejected before any migration runs.
+ * snapshot is rejected before any migration runs. Every field is read from the input exactly
+ * once and the result is a plain copy, so later steps never see a snapshot that changes.
  */
-function decodeSnapshot(snapshot: WaSqliteSessionSnapshot): readonly DecodedTable[] {
+function decodeSnapshot(snapshot: WaSqliteSessionSnapshot): DecodedSnapshot {
     if (!isRecord(snapshot)) {
         throw new Error('sqlite session snapshot must be an object')
     }
-    if (snapshot.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) {
-        throw new Error(
-            `unsupported sqlite session snapshot schemaVersion ${String(snapshot.schemaVersion)}`
-        )
+    const { schemaVersion, sessionId, tables: serializedTables } = snapshot
+    if (schemaVersion !== SNAPSHOT_SCHEMA_VERSION) {
+        throw new Error('unsupported sqlite session snapshot schemaVersion')
     }
-    assertSessionId(snapshot.sessionId)
-    if (!isRecord(snapshot.tables)) {
+    assertSessionId(sessionId)
+    if (!isRecord(serializedTables)) {
         throw new Error('sqlite session snapshot tables must be an object')
     }
 
-    for (const table of Object.keys(snapshot.tables)) {
+    for (const table of Object.keys(serializedTables)) {
         if (!hasOwn(TRANSFER_POLICY, table)) {
             throw new Error(`sqlite session snapshot has unknown table "${table}"`)
         }
@@ -245,40 +267,77 @@ function decodeSnapshot(snapshot: WaSqliteSessionSnapshot): readonly DecodedTabl
         }
     }
 
-    const decoded: DecodedTable[] = []
+    const tables: DecodedTable[] = []
+    let rowCount = 0
     for (const table of EXPORT_TABLES) {
-        if (!hasOwn(snapshot.tables, table)) {
+        if (!hasOwn(serializedTables, table)) {
             continue
         }
-        const serializedRows: unknown = snapshot.tables[table]
+        const serializedRows: unknown = serializedTables[table]
         if (!Array.isArray(serializedRows)) {
             throw new Error(`sqlite session snapshot table "${table}" must be an array of rows`)
         }
-        const columns = new Set<string>()
-        const rows = serializedRows.map((serializedRow: unknown) => {
+        let columns: readonly string[] = []
+        const rows = serializedRows.map((serializedRow: unknown, index: number) => {
             if (!isRecord(serializedRow)) {
                 throw new Error(`sqlite session snapshot table "${table}" has a non-object row`)
             }
-            const row: Record<string, unknown> = {}
-            for (const column of Object.keys(serializedRow)) {
-                row[column] = deserializeValue(table, column, serializedRow[column])
-                columns.add(column)
-            }
-            if (row.session_id !== snapshot.sessionId) {
+            const rowColumns = Object.keys(serializedRow)
+            if (index === 0) {
+                columns = rowColumns
+            } else if (
+                rowColumns.length !== columns.length ||
+                !rowColumns.every((column) => hasOwn(serializedRows[0] as object, column))
+            ) {
+                // One column set per table also keeps the connection's statement cache bounded.
                 throw new Error(
-                    `sqlite session snapshot table "${table}" has a row outside session "${snapshot.sessionId}"`
+                    `sqlite session snapshot table "${table}" has rows with different columns`
+                )
+            }
+            // No prototype, so a hostile `__proto__` key is just another column name.
+            const row: Record<string, unknown> = Object.create(null)
+            for (const column of rowColumns) {
+                if (column === '__proto__' || !COLUMN_NAME_PATTERN.test(column)) {
+                    throw new Error(
+                        `sqlite session snapshot table "${table}" has an invalid column name`
+                    )
+                }
+                row[column] = deserializeValue(table, column, serializedRow[column])
+            }
+            if (row.session_id !== sessionId) {
+                throw new Error(
+                    `sqlite session snapshot table "${table}" has a row outside session "${sessionId}"`
                 )
             }
             return row
         })
-        decoded.push({ table, rows, columns })
+        rowCount += rows.length
+        tables.push({ table, rows, columns })
     }
-    return decoded
+    if (rowCount === 0) {
+        throw new Error(`sqlite session snapshot has no rows for session "${sessionId}"`)
+    }
+    return { sessionId, tables }
+}
+
+function findConflicts(connection: WaSqliteConnection, sessionId: string): ExportedTable[] {
+    return EXPORT_TABLES.filter(
+        (table) =>
+            tableExists(connection, table) &&
+            connection.get(`SELECT 1 AS present FROM ${table} WHERE session_id = ? LIMIT 1`, [
+                sessionId
+            ]) !== null
+    )
 }
 
 /**
  * Reads every transferable row of `sessionId` into a JSON-safe snapshot. The source is
  * never modified (copy-only): deleting the origin is the caller's decision.
+ *
+ * Stop the client that owns the session before exporting. A snapshot taken while it is still
+ * running, then resumed elsewhere, leaves two live copies of the same keys whose Signal
+ * ratchets diverge. The snapshot holds private keys in clear text: encrypt and authenticate it
+ * in transit and at rest, this module does neither.
  *
  * All reads happen in one transaction of the connection, so the snapshot is consistent even
  * with concurrent writers. Tables that do not exist yet at the source (their migration
@@ -316,16 +375,24 @@ export async function exportSqliteSession(
 
 /**
  * Writes a snapshot produced by {@link exportSqliteSession} into the destination, atomically:
- * either every row lands or the destination is left untouched. Other sessions are never read
+ * either every row lands or the session is left as it was. Other sessions are never read
  * or modified.
  *
  * Order matters here. The migrations for the snapshot's domains run first, *outside* the
  * transaction: `ensureSqliteMigrations` opens its own `runInTransaction`, and nesting it
  * inside another one would wait forever on the connection's transaction queue. They are
- * idempotent, so a later failure leaves only empty tables behind. The write itself is then a
- * single transaction that validates every snapshot column against the destination's
- * `PRAGMA table_info` (rejecting unknown columns, which also guards the identifiers spliced
- * into SQL), checks for an existing session, optionally clears it, and inserts the rows.
+ * idempotent, so a later failure leaves only empty tables behind (the same tables the client
+ * creates on its first start); an existing session is detected before they run, so a refused
+ * import leaves the file untouched. The write itself is then a single transaction that
+ * validates every snapshot column against the destination's `PRAGMA table_info` (rejecting
+ * unknown columns, which also guards the identifiers spliced into SQL), checks again for an
+ * existing session, optionally clears it, and inserts the rows.
+ *
+ * The snapshot is untrusted input: tables, columns, value types and the `session_id` of every
+ * row are checked, but its origin is not. Authenticate it before calling, and authorise
+ * `overwrite`, which replaces the credentials of the session. A snapshot without any row is
+ * refused, so a wrong or empty export can never wipe a session through `overwrite`. The size
+ * of the snapshot is not limited here, bound it where it is received.
  *
  * @throws {WaSqliteSessionConflictError} the session already exists and `overwrite` is not `true`.
  */
@@ -334,16 +401,24 @@ export async function importSqliteSession(
     snapshot: WaSqliteSessionSnapshot,
     options?: WaSqliteSessionImportOptions
 ): Promise<void> {
-    const decoded = decodeSnapshot(snapshot)
-    const { sessionId } = snapshot
+    const { sessionId, tables } = decodeSnapshot(snapshot)
+    const overwrite = options?.overwrite === true
+
+    if (!overwrite) {
+        const existing = findConflicts(connection, sessionId)
+        if (existing.length > 0) {
+            throw new WaSqliteSessionConflictError(sessionId, existing)
+        }
+    }
+
     const domains = new Set<WaSqliteMigrationDomain>()
-    for (const { table } of decoded) {
+    for (const { table } of tables) {
         domains.add(TRANSFER_POLICY[table].domain)
     }
     await ensureSqliteMigrations(connection, [...domains])
 
     await connection.runInTransaction(() => {
-        for (const { table, columns } of decoded) {
+        for (const { table, columns } of tables) {
             const known = readColumns(connection, table)
             if (known.size === 0) {
                 throw new Error(
@@ -359,30 +434,24 @@ export async function importSqliteSession(
             }
         }
 
-        const existing = EXPORT_TABLES.filter((table) => tableExists(connection, table))
-        const conflicts = existing.filter(
-            (table) =>
-                connection.get(`SELECT 1 AS present FROM ${table} WHERE session_id = ? LIMIT 1`, [
-                    sessionId
-                ]) !== null
-        )
-        if (conflicts.length > 0 && options?.overwrite !== true) {
+        const conflicts = findConflicts(connection, sessionId)
+        if (conflicts.length > 0 && !overwrite) {
             throw new WaSqliteSessionConflictError(sessionId, conflicts)
         }
-        for (const table of existing) {
+        for (const table of conflicts) {
             connection.run(`DELETE FROM ${table} WHERE session_id = ?`, [sessionId])
         }
 
-        for (const { table, rows } of decoded) {
+        for (const { table, rows, columns } of tables) {
+            if (rows.length === 0) {
+                continue
+            }
+            const insert = `INSERT INTO ${table} (${columns.map(quoteIdentifier).join(', ')}) VALUES (${columns
+                .map(() => '?')
+                .join(', ')})`
             for (const row of rows) {
-                const columns = Object.keys(row)
-                if (columns.length === 0) {
-                    throw new Error(`sqlite session import: table "${table}" has an empty row`)
-                }
                 connection.run(
-                    `INSERT INTO ${table} (${columns.map(quoteIdentifier).join(', ')}) VALUES (${columns
-                        .map(() => '?')
-                        .join(', ')})`,
+                    insert,
                     columns.map((column) => row[column])
                 )
             }
