@@ -22,10 +22,26 @@ válidos. JSDoc, changelogs, changesets e instruções de publicação fazem par
 | Phash          | Buffer expansível do upstream, sem limite por padrão; limite local somente quando explícito                                                                            | Phash-compatibility e resolução de opções                                          |
 | Proxy TCP      | Dial de literal IPv6 sem colchetes; erro de URL inválida não expõe userinfo                                                                                            | Testes TCP proxy e CONNECT local                                                   |
 | Pacotes        | Core e SQLite do fork usam identidades/peer do fork; CJS e ESM funcionam sem um segundo core upstream                                                                  | Gates do publisher e dos tarballs                                                  |
+| Transferência  | Export/import SQLite por `session_id` (16 tabelas em `TRANSFER_POLICY`); origem intacta; grava em uma transação; recusa sessão existente sem `overwrite`               | Unitários de session-transfer e cross-check com SDK + FakeWaServer                 |
 
 Esses pontos orientam a revisão do upgrade; não substituem a comparação completa do diff
 do fork. Há outras customizações, inclusive no envio de mensagens e newsletters, cujos
 testes também precisam permanecer verdes.
+
+### Transferência de sessão
+
+`exportSqliteSession` e `importSqliteSession` vivem em `packages/store-sqlite/src/session-transfer.ts`,
+sem tocar nos stores, migrações nem `table-names.ts` do upstream. `TRANSFER_POLICY` classifica
+as 22 tabelas por `session_id`: 16 exportadas e 6 excluídas (retry, mailbox, chat metadata). O
+import executa `ensureSqliteMigrations` antes de abrir a transação (ela usa
+`runInTransaction`; aninhar travaria a fila), valida as colunas do snapshot com
+`PRAGMA table_info` e grava tudo em uma única transação. A origem nunca é alterada; apagá-la, o
+transporte do snapshot e a cifragem dele são responsabilidade do consumidor.
+
+Se o upstream adicionar tabela em `WaSqliteTableName`, `typecheck:all` falha em
+`TRANSFER_POLICY` até a tabela ser classificada (`export` com o domínio de migração, ou
+`exclude`). Colunas novas em tabelas exportadas viajam sozinhas; um destino mais antigo as
+rejeita no import.
 
 ## Limites do contrato
 
