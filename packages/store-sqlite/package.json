@@ -1,6 +1,6 @@
 {
     "name": "@wayapiteam/zapo-store-sqlite",
-    "version": "1.4.0",
+    "version": "1.3.0",
     "description": "SQLite store provider for the WayAPI Zapo fork",
     "license": "MIT",
     "author": "vinikjkkj <contact@vinicius.email> (https://github.com/vinikjkkj)",
