@@ -1,5 +1,27 @@
 # @wayapiteam/zapo-store-sqlite
 
+## 1.4.0
+
+### Minor Changes
+
+- 40a85a8: Add `exportSqliteSession` and `importSqliteSession` to copy one session between SQLite files by
+  `session_id`. The export reads the 16 transferable tables in a single transaction into a
+  JSON-safe snapshot and never modifies the source. The import validates the snapshot, runs the
+  needed migrations, and writes in one transaction that rolls back entirely on failure. An existing
+  session at the destination is refused with `WaSqliteSessionConflictError` unless `overwrite: true`.
+  Retry, mailbox and chat-metadata tables are never transferred, and a table added upstream must be
+  classified in `TRANSFER_POLICY` before the package typechecks. The snapshot carries private keys
+  in clear text: stop the source first, and encrypt and authenticate the snapshot in transit.
+
+### Patch Changes
+
+- 131226c: Persist the existing auth `loginCounter` across store reloads. SQL providers add a nullable
+  counter column without rebuilding credential tables or rewriting stored keys. Legacy records
+  keep the core's existing fallback until the next successful login.
+
+    MySQL can resume the counter migration when its compatible column was committed before
+    the migration marker; incompatible preexisting columns still reject initialization.
+
 ## 1.3.0
 
 ### Minor Changes
