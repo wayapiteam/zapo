@@ -222,6 +222,11 @@ function deserializeValue(table: string, column: string, value: unknown): unknow
             if (!isCanonicalBase64(value.base64)) {
                 throw new Error(`sqlite session snapshot: ${table}.${column} has invalid base64`)
             }
+            // A zero-length view over a decoded Buffer is bound as NULL by node:sqlite on
+            // Node 22/23, losing the empty blob. A standalone empty array binds correctly.
+            if (value.base64.length === 0) {
+                return new Uint8Array(0)
+            }
             const decoded = Buffer.from(value.base64, 'base64')
             return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength)
         }
