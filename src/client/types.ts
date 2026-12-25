@@ -1469,7 +1469,13 @@ export type WaConnectionEvent =
           readonly reason: WaDisconnectReason
           /** `null` for client-initiated closes; populated when the server / transport emits one. */
           readonly code: WaConnectionCode | null
-          /** `true` means the device was unlinked – do not reconnect, re-pair. */
+          /**
+           * `true` means the device was unlinked – do not reconnect, re-pair. The client
+           * stays closed after a server-driven logout (`stream_error_force_logout`,
+           * `stream_error_device_removed`); call {@link WaClient.connect} to pair again.
+           * This event is emitted before the stored credentials are wiped, so a `connect()`
+           * issued synchronously from the listener still resumes the old session.
+           */
           readonly isLogout: boolean
           readonly isNewLogin: false
       }

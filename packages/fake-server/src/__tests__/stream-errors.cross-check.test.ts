@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import type { WaClient } from 'zapo-js'
+import type { WaClient, WaClientEventMap, WaConnectionEvent } from 'zapo-js'
 
 import { FakeWaServer } from '../api/FakeWaServer'
+import type { WaFakeConnectionPipeline } from '../infra/WaFakeConnectionPipeline'
+import { parsePairingQrString } from '../protocol/auth/pair-device'
 import {
     buildStreamErrorCode,
     buildStreamErrorDeviceRemoved,
@@ -32,6 +34,24 @@ function waitForCloseReason(client: WaClient, timeoutMs = 5_000): Promise<CloseE
     })
 }
 
+async function pairClient(
+    server: FakeWaServer,
+    client: WaClient,
+    pipeline: WaFakeConnectionPipeline
+): Promise<void> {
+    const qrPromise = new Promise<Parameters<WaClientEventMap['auth_qr']>[0]>((resolve) => {
+        client.once('auth_qr', resolve)
+    })
+    const pairedPromise = new Promise<void>((resolve) => {
+        client.once('auth_paired', () => resolve())
+    })
+    await server.runPairing(pipeline, { deviceJid: '5511999999999:1@s.whatsapp.net' }, async () => {
+        const { advSecretKey, identityPublicKey } = parsePairingQrString((await qrPromise).qr)
+        return { advSecretKey, identityPublicKey }
+    })
+    await pairedPromise
+}
+
 async function pushStreamErrorAndWaitForClose(
     server: FakeWaServer,
     streamError: ReturnType<typeof buildStreamErrorCode>
@@ -51,17 +71,59 @@ async function pushStreamErrorAndWaitForClose(
     return { client, close }
 }
 
-test('stream:error code=516 triggers a logout-style close (force_logout)', async () => {
+test('stream:error code=516 logs out without reconnecting, and connect() pairs again', async () => {
     const server = await FakeWaServer.start()
+    const sessionId = 'stream-error-force-logout'
+    const { client, store } = createZapoClient(server, { sessionId })
+    const auth = store.session(sessionId).auth
+    const closes: Extract<WaConnectionEvent, { readonly status: 'close' }>[] = []
+    let authenticatedPipelines = 0
+    server.onAuthenticatedPipeline(() => {
+        authenticatedPipelines += 1
+    })
+    client.on('connection', (event) => {
+        if (event.status === 'close') {
+            closes.push(event)
+        }
+    })
+
     try {
-        const { client, close } = await pushStreamErrorAndWaitForClose(
-            server,
-            buildStreamErrorCode(516)
-        )
-        assert.equal(close.status, 'close')
-        assert.equal(close.reason, 'stream_error_force_logout')
-        await client.disconnect().catch(() => undefined)
+        await client.connect()
+        const unpaired = await server.waitForAuthenticatedPipeline()
+
+        // the server restarts the connection after pair-success
+        const restartedPromise = server.waitForNextAuthenticatedPipeline()
+        await pairClient(server, client, unpaired)
+        const registered = await restartedPromise
+        assert.ok((await auth.load())?.meJid)
+
+        const closePromise = waitForCloseReason(client)
+        await registered.sendStanza(buildStreamErrorCode(516))
+        await closePromise
+        const pipelinesAtClose = authenticatedPipelines
+        await new Promise((resolve) => setTimeout(resolve, 500))
+
+        assert.equal(authenticatedPipelines, pipelinesAtClose, 'client must not reconnect')
+        assert.deepEqual(closes, [
+            {
+                status: 'close',
+                reason: 'stream_error_force_logout',
+                code: 516,
+                isLogout: true,
+                isNewLogin: false
+            }
+        ])
+        assert.equal(await auth.load(), null)
+
+        const freshPromise = server.waitForNextAuthenticatedPipeline()
+        await client.connect()
+        const fresh = await freshPromise
+        const freshRestartedPromise = server.waitForNextAuthenticatedPipeline()
+        await pairClient(server, client, fresh)
+        await freshRestartedPromise
+        assert.ok((await auth.load())?.meJid)
     } finally {
+        await client.disconnect().catch(() => undefined)
         await server.stop()
     }
 })

@@ -116,22 +116,16 @@ export function createStreamControlHandler(
         })
     }
 
+    /** Terminal: the client stays closed until the consumer calls `connect()` again. */
     const logoutDueToStreamError = async (
         reason: WaDisconnectReason,
-        code: WaConnectionCode | null,
-        shouldRestartBackend: boolean
+        code: WaConnectionCode | null
     ): Promise<void> => {
         stopCommsImmediately()
         await runStreamControlLifecycle(reason, async () => {
-            logger.warn('logging out due to stream control node', {
-                reason,
-                shouldRestartBackend
-            })
+            logger.warn('logging out due to stream control node', { reason })
             await disconnect(reason, true, code)
             await clearStoredCredentials()
-            if (shouldRestartBackend) {
-                await restartBackendAfterStreamControl(reason)
-            }
         })
     }
 
@@ -158,8 +152,7 @@ export function createStreamControlHandler(
                         if (result.code === WA_STREAM_SIGNALING.FORCE_LOGOUT_CODE) {
                             await logoutDueToStreamError(
                                 WA_DISCONNECT_REASONS.STREAM_ERROR_FORCE_LOGOUT,
-                                result.code,
-                                true
+                                result.code
                             )
                             return
                         }
@@ -177,8 +170,7 @@ export function createStreamControlHandler(
                     logger.warn('received stream:error device removed, logging out')
                     await logoutDueToStreamError(
                         WA_DISCONNECT_REASONS.STREAM_ERROR_DEVICE_REMOVED,
-                        null,
-                        false
+                        null
                     )
                     return
                 case WA_DISCONNECT_REASONS.STREAM_ERROR_ACK:

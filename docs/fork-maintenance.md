@@ -23,6 +23,7 @@ válidos. JSDoc, changelogs, changesets e instruções de publicação fazem par
 | Proxy TCP      | Dial de literal IPv6 sem colchetes; erro de URL inválida não expõe userinfo                                                                                                    | Testes TCP proxy e CONNECT local                                                   |
 | Pacotes        | Core e SQLite do fork usam identidades/peer do fork; CJS e ESM funcionam sem um segundo core upstream                                                                          | Gates do publisher e dos tarballs                                                  |
 | Transferência  | Export/import SQLite por `session_id` (16 tabelas em `TRANSFER_POLICY`); origem intacta; grava em uma transação; recusa sessão existente sem `overwrite`                       | Unitários de session-transfer e cross-check com SDK + FakeWaServer                 |
+| Logout remoto  | `stream:error` 516 encerra como `device_removed`: um close `isLogout`, credenciais limpas e nenhuma conexão nova até o consumidor chamar `connect()`                           | Unitário do stream control e cross-check stream-errors do fake-server              |
 | Status         | `<status>` de topo nunca fica sem resposta quando traz `id` e `from`: passa pelo pipeline de mensagens ou recebe ack/nack `class="status"`; `ignoreKey` o trata como `message` | Unitários dos coordenadores e cross-checks push/status-broadcast do fake-server    |
 
 Esses pontos orientam a revisão do upgrade; não substituem a comparação completa do diff
@@ -51,6 +52,17 @@ e o autor em `key.participant`; o de grupo tem o JID do grupo em `key.remoteJid`
 `offline = true`. Quem não consome status deve registrar, antes de `connect()`,
 `client.ignoreKey({ remoteJid: 'status@broadcast', only: ['message'] })`: a stanza é confirmada
 sem decriptação nem evento. Esse filtro não cobre status de grupo.
+
+### Force logout (516)
+
+Divergência do upstream: na base 1.11.0, o `<stream:error code="516">` limpa as credenciais e
+abre sozinho uma conexão sem login. No fork ele apenas desloga, como `device_removed`, porque o
+consumidor trata o close `isLogout` como terminal e descarta o client, e a conexão interna ficava
+solta até o processo reiniciar. Um `disconnect()` chamado no listener do close não a impedia. Quem
+quiser parear de novo chama `connect()`. O `stream:error` 515 continua reconectando.
+
+Vale para 516 e `device_removed`: o close é emitido antes da limpeza das credenciais, então um
+`connect()` síncrono dentro do listener ainda retoma a sessão antiga.
 
 ### Transferência de sessão
 

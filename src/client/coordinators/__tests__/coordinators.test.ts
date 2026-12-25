@@ -1716,7 +1716,7 @@ test('stream control handler handles force-logout, replaced and device-removed f
         kind: 'stream_error_code',
         code: WA_STREAM_SIGNALING.FORCE_LOGOUT_CODE
     })
-    assert.deepEqual(calls, ['stopComms', 'disconnect', 'clear_credentials', 'connect'])
+    assert.deepEqual(calls, ['stopComms', 'disconnect', 'clear_credentials'])
     assert.deepEqual(disconnectCalls, [
         {
             reason: WA_DISCONNECT_REASONS.STREAM_ERROR_FORCE_LOGOUT,
@@ -1724,7 +1724,7 @@ test('stream control handler handles force-logout, replaced and device-removed f
             code: WA_STREAM_SIGNALING.FORCE_LOGOUT_CODE
         }
     ])
-    assert.deepEqual(connectCalls, [WA_CONNECTION_REASONS.RECONNECTED])
+    assert.deepEqual(connectCalls, [])
     assert.equal(clearCredentialsCalls, 1)
 
     calls.length = 0

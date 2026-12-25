@@ -1,5 +1,18 @@
 # zapo-js
 
+## Unreleased (fork)
+
+### Patch Changes
+
+- Stop reconnecting after `<stream:error code="516">` (force logout). The client still emits one
+  `connection` close with reason `stream_error_force_logout`, code 516 and `isLogout: true`, and
+  wipes the stored credentials, but no longer opens a new unauthenticated connection on its own.
+  This matches `device_removed` and diverges from upstream. See
+  [fork contracts](docs/fork-maintenance.md).
+- **Consumers**: a client that relied on the automatic restart to receive a new QR after a force
+  logout must now call `connect()` again, once the close listener has returned and the
+  credentials have been wiped.
+
 ## 1.11.1 (fork)
 
 ### Patch Changes
