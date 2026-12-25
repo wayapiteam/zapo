@@ -21,6 +21,7 @@ export interface CreateZapoClientOptions {
 
 export interface ZapoClientFixture {
     readonly client: WaClient
+    readonly store: ReturnType<typeof createStore>
 }
 
 export function createZapoClient(
@@ -51,5 +52,5 @@ export function createZapoClient(
         options.logger ?? NOOP_LOGGER
     )
 
-    return { client }
+    return { client, store }
 }
