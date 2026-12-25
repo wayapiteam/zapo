@@ -10,23 +10,47 @@ válidos. JSDoc, changelogs, changesets e instruções de publicação fazem par
 
 ## Comportamentos a preservar
 
-| Área           | Contrato do fork                                                                                                                                                       | Proteção principal                                                                 |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Entrada        | 12 handlers ativos e 4096 aguardando por geração; 4108 chunks wire; budgets separados de 64 MiB para wire/corpos preparados; pré-ready de 2048 frames/16 MiB           | Testes de WaComms e gates de fila/loopback                                         |
-| Respostas IQ   | Antecipar somente result/error de uma consulta IQ pendente; reutilizar o correlacionador e decodificar uma vez; preservar contagem offline, eventos e receipts/retries | Correlação, prepared-input, coordenador e loopback com 12 consultas/4096 pendentes |
-| Filtros        | Filtros raw arbitrários mantêm autoridade antes da resolução e desativam a antecipação; ignoreKey exclui IQ antes do predicado do usuário                              | Testes de filtros/ignoreKey e loopback                                             |
-| Lifecycle      | Pedidos posteriores de disconnect vencem restarts anteriores; revalidar geração após I/O e antes de abrir outro comms; geração antiga não resolve consulta nova        | Testes do connection manager, geração e reconexão                                  |
-| Consultas      | Timeout/rejeição de envio só removem a inscrição original; reutilizar ID não permite que conclusão antiga remova a consulta nova                                       | Query-correlation e loopback com rejeição tardia                                   |
-| Persistência   | Salvar/reler loginCounter nos cinco providers; registros antigos mantêm fallback; migrações preservam chaves e isolamento por sessão                                   | Testes dos providers e gate de upgrade/rollback                                    |
-| Migração MySQL | Retomar coluna de contador já criada e compatível após interrupção; rejeitar coluna incompatível                                                                       | Integração MySQL com falhas de DDL injetadas                                       |
-| Phash          | Buffer expansível do upstream, sem limite por padrão; limite local somente quando explícito                                                                            | Phash-compatibility e resolução de opções                                          |
-| Proxy TCP      | Dial de literal IPv6 sem colchetes; erro de URL inválida não expõe userinfo                                                                                            | Testes TCP proxy e CONNECT local                                                   |
-| Pacotes        | Core e SQLite do fork usam identidades/peer do fork; CJS e ESM funcionam sem um segundo core upstream                                                                  | Gates do publisher e dos tarballs                                                  |
-| Transferência  | Export/import SQLite por `session_id` (16 tabelas em `TRANSFER_POLICY`); origem intacta; grava em uma transação; recusa sessão existente sem `overwrite`               | Unitários de session-transfer e cross-check com SDK + FakeWaServer                 |
+| Área           | Contrato do fork                                                                                                                                                               | Proteção principal                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| Entrada        | 12 handlers ativos e 4096 aguardando por geração; 4108 chunks wire; budgets separados de 64 MiB para wire/corpos preparados; pré-ready de 2048 frames/16 MiB                   | Testes de WaComms e gates de fila/loopback                                         |
+| Respostas IQ   | Antecipar somente result/error de uma consulta IQ pendente; reutilizar o correlacionador e decodificar uma vez; preservar contagem offline, eventos e receipts/retries         | Correlação, prepared-input, coordenador e loopback com 12 consultas/4096 pendentes |
+| Filtros        | Filtros raw arbitrários mantêm autoridade antes da resolução e desativam a antecipação; ignoreKey exclui IQ antes do predicado do usuário                                      | Testes de filtros/ignoreKey e loopback                                             |
+| Lifecycle      | Pedidos posteriores de disconnect vencem restarts anteriores; revalidar geração após I/O e antes de abrir outro comms; geração antiga não resolve consulta nova                | Testes do connection manager, geração e reconexão                                  |
+| Consultas      | Timeout/rejeição de envio só removem a inscrição original; reutilizar ID não permite que conclusão antiga remova a consulta nova                                               | Query-correlation e loopback com rejeição tardia                                   |
+| Persistência   | Salvar/reler loginCounter nos cinco providers; registros antigos mantêm fallback; migrações preservam chaves e isolamento por sessão                                           | Testes dos providers e gate de upgrade/rollback                                    |
+| Migração MySQL | Retomar coluna de contador já criada e compatível após interrupção; rejeitar coluna incompatível                                                                               | Integração MySQL com falhas de DDL injetadas                                       |
+| Phash          | Buffer expansível do upstream, sem limite por padrão; limite local somente quando explícito                                                                                    | Phash-compatibility e resolução de opções                                          |
+| Proxy TCP      | Dial de literal IPv6 sem colchetes; erro de URL inválida não expõe userinfo                                                                                                    | Testes TCP proxy e CONNECT local                                                   |
+| Pacotes        | Core e SQLite do fork usam identidades/peer do fork; CJS e ESM funcionam sem um segundo core upstream                                                                          | Gates do publisher e dos tarballs                                                  |
+| Transferência  | Export/import SQLite por `session_id` (16 tabelas em `TRANSFER_POLICY`); origem intacta; grava em uma transação; recusa sessão existente sem `overwrite`                       | Unitários de session-transfer e cross-check com SDK + FakeWaServer                 |
+| Status         | `<status>` de topo nunca fica sem resposta quando traz `id` e `from`: passa pelo pipeline de mensagens ou recebe ack/nack `class="status"`; `ignoreKey` o trata como `message` | Unitários dos coordenadores e cross-checks push/status-broadcast do fake-server    |
 
 Esses pontos orientam a revisão do upgrade; não substituem a comparação completa do diff
 do fork. Há outras customizações, inclusive no envio de mensagens e newsletters, cujos
 testes também precisam permanecer verdes.
+
+### Stanzas de status
+
+Backport do PR upstream [#358](https://github.com/vinikjkkj/zapo/pull/358), commit
+`63722dc091456dd94d907351de0aec77891a1635`, lançado no upstream em 1.13.0; não traz outra mudança
+posterior à base 1.11.0. Ao integrar 1.13.0 ou superior, usar a versão do upstream e
+remover este backport. O upstream já tinha `resolveUnavailableMessageKind`, de outra
+mudança; o fork não o trouxe e mantém a classificação de `<unavailable>` da base 1.11.0.
+
+| Stanza `<status>`                        | Evento                   | Resposta                                      |
+| ---------------------------------------- | ------------------------ | --------------------------------------------- |
+| `status@broadcast` ou grupo              | `message`                | Receipt `class="status"`                      |
+| Newsletter                               | `debug_unhandled_stanza` | Ack `class="status"`, sem `participant`       |
+| Sem `type`                               | `debug_unhandled_stanza` | Nack `class="status"` 490 (500 em newsletter) |
+| Descartada por filtro raw ou `ignoreKey` | Nenhum                   | Ack `class="status"`                          |
+
+Falha de decriptação segue o fluxo normal de retry. No evento `message`, o status de um
+contato tem `key.remoteJid = 'status@broadcast'`, `key.isBroadcast = true`, `key.isGroup = false`
+e o autor em `key.participant`; o de grupo tem o JID do grupo em `key.remoteJid`,
+`key.isGroup = true` e `rawNode.tag = 'status'`. O backlog chega pelo mesmo evento, com
+`offline = true`. Quem não consome status deve registrar, antes de `connect()`,
+`client.ignoreKey({ remoteJid: 'status@broadcast', only: ['message'] })`: a stanza é confirmada
+sem decriptação nem evento. Esse filtro não cobre status de grupo.
 
 ### Transferência de sessão
 
