@@ -1,6 +1,6 @@
 # zapo-js
 
-## Unreleased (fork)
+## 1.11.2 (fork)
 
 ### Patch Changes
 
