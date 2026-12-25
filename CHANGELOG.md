@@ -15,7 +15,8 @@
 - **Consumers**: contact statuses that were silently dropped now fire `message`, including the
   offline backlog. To keep ignoring them, call
   `client.ignoreKey({ remoteJid: 'status@broadcast', only: ['message'] })` before `connect()`: the
-  stanza is dropped without decrypting and still acked. See
+  stanza is dropped without decrypting and still acked. Group statuses also fire `message`, under
+  the group JID, and this filter does not cover them. See
   [fork contracts](docs/fork-maintenance.md).
 - Allow twelve incoming handlers per connection generation, retaining 4096 waiting
   callbacks and the existing byte budgets. Bound admitted wire input to 4108 chunks.
