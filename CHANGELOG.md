@@ -1,6 +1,6 @@
 # zapo-js
 
-## Unreleased (fork)
+## 1.11.1 (fork)
 
 ### Patch Changes
 
@@ -18,6 +18,11 @@
   stanza is dropped without decrypting and still acked. Group statuses also fire `message`, under
   the group JID, and this filter does not cover them. See
   [fork contracts](docs/fork-maintenance.md).
+
+## 1.11.0 (fork)
+
+### Patch Changes
+
 - Allow twelve incoming handlers per connection generation, retaining 4096 waiting
   callbacks and the existing byte budgets. Bound admitted wire input to 4108 chunks.
   Cover the thirteenth waiter, twelve pending IQ queries with a full backlog, failure
