@@ -4,6 +4,19 @@
 
 ### Patch Changes
 
+- Answer inbound top-level `<status>` stanzas (backport of upstream
+  [#358](https://github.com/vinikjkkj/zapo/pull/358), commit `63722dc`; nothing else from
+  1.12 or later is included). WhatsApp now delivers status updates under that tag, which had no
+  handler and got no ack, so the server redelivered them and recycled the stream with
+  `<stream:error><ack/></stream:error>`. A `status@broadcast` or group `<status>` is now decrypted,
+  emitted as `message` and answered with a `class="status"` receipt; a newsletter one is acked and
+  still reported through `debug_unhandled_stanza`, and one without `type` is nacked. Delivery
+  receipts of a status that arrives as `<message>` gain `class="status"` too.
+- **Consumers**: contact statuses that were silently dropped now fire `message`, including the
+  offline backlog. To keep ignoring them, call
+  `client.ignoreKey({ remoteJid: 'status@broadcast', only: ['message'] })` before `connect()`: the
+  stanza is dropped without decrypting and still acked. See
+  [fork contracts](docs/fork-maintenance.md).
 - Allow twelve incoming handlers per connection generation, retaining 4096 waiting
   callbacks and the existing byte budgets. Bound admitted wire input to 4108 chunks.
   Cover the thirteenth waiter, twelve pending IQ queries with a full backlog, failure
