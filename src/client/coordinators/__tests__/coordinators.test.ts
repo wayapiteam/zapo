@@ -12,7 +12,10 @@ import { WaIncomingNodeCoordinator } from '@client/coordinators/WaIncomingNodeCo
 import { WaMessageDispatchCoordinator } from '@client/coordinators/WaMessageDispatchCoordinator'
 import { WaPassiveTasksCoordinator } from '@client/coordinators/WaPassiveTasksCoordinator'
 import { createStreamControlHandler } from '@client/coordinators/WaStreamControlCoordinator'
-import { createGroupMetadataCache } from '@client/messaging/group-metadata'
+import {
+    createGroupMetadataCache,
+    type GroupMetadataQueryResult
+} from '@client/messaging/group-metadata'
 import { buildMediaMessageContent, type WaMediaMessageOptions } from '@client/messaging/messages'
 import type {
     WaAppStateMutationEvent,
@@ -31,6 +34,7 @@ import { computePhashV2 } from '@message/crypto/phash'
 import { unpadPkcs7 } from '@message/encode/padding'
 import { handleIncomingMessageAck } from '@message/primitives/incoming'
 import type { WaSendMessageContent } from '@message/types'
+import { MessagePublishNackError } from '@message/WaMessageClient'
 import { proto, type Proto } from '@proto'
 import {
     WA_APP_STATE_COLLECTION_STATES,
@@ -175,7 +179,9 @@ function createMessageDispatchCoordinator(
         readonly buildMessageContent?: (
             content: WaSendMessageContent
         ) => Promise<{ readonly message: Proto.IMessage }>
+        readonly queryGroupMetadata?: (groupJid: string) => Promise<GroupMetadataQueryResult>
         readonly senderKeyManager?: unknown
+        readonly signalProtocol?: unknown
         readonly messageClient?: unknown
         readonly retryTracker?: unknown
         readonly fanoutResolver?: unknown
@@ -188,7 +194,7 @@ function createMessageDispatchCoordinator(
 ): WaMessageDispatchCoordinator {
     const groupMetadataCache = createGroupMetadataCache({
         groupMetadataStore,
-        queryGroupMetadata: async () => ({ participants: [] }),
+        queryGroupMetadata: overrides?.queryGroupMetadata ?? (async () => ({ participants: [] })),
         logger: createNoopLogger()
     })
 
@@ -204,7 +210,7 @@ function createMessageDispatchCoordinator(
         appStateSyncKeyProtocol: {} as never,
         buildMessageContent: overrides?.buildMessageContent ?? (async () => ({ message: {} })),
         senderKeyManager: (overrides?.senderKeyManager ?? {}) as never,
-        signalProtocol: {} as never,
+        signalProtocol: (overrides?.signalProtocol ?? {}) as never,
         signalStore: (overrides?.signalStore ?? {}) as never,
         sessionStore: (overrides?.sessionStore ?? {}) as never,
         identityStore: (overrides?.identityStore ?? {}) as never,
@@ -3376,4 +3382,480 @@ test('syncSignalSession rejects group jids before touching the session', async (
     )
 
     assert.deepEqual(harness.calls, [])
+})
+
+test('group sender-key 421 with unchanged addressing mode refreshes once, skips retry, and cools down', async () => {
+    const groupJid = '120363000000000421@g.us'
+    const metadata = new WaGroupMetadataMemoryStore()
+    let queryCalls = 0
+    let publishCalls = 0
+    let markDistributedCalls = 0
+    try {
+        await metadata.upsertGroupMetadata({
+            groupJid,
+            participants: ['100@lid', '200@lid'],
+            updatedAtMs: Date.now()
+        })
+        const coordinator = createMessageDispatchCoordinator(metadata, {
+            meJid: '5511000000000:1@s.whatsapp.net',
+            meLid: '777777:1@lid',
+            buildMessageContent: async () => ({ message: { conversation: 'acp2 blocked' } }),
+            queryGroupMetadata: async () => {
+                queryCalls += 1
+                return {
+                    participants: ['100@lid', '200@lid'],
+                    addressingMode: 'lid'
+                }
+            },
+            signalStore: { getRegistrationInfo: async () => null },
+            fanoutResolver: {
+                resolveGroupParticipantDeviceJids: async (users: readonly string[]) =>
+                    users.map((jid) => jid)
+            },
+            retryTracker: {
+                track: async (_meta: unknown, publish: () => Promise<unknown>) => publish()
+            },
+            messageClient: {
+                publishNode: async (node: BinaryNode) => {
+                    publishCalls += 1
+                    throw new MessagePublishNackError(
+                        `negative publish ack: tag=ack id=${node.attrs.id} class=message error=421`,
+                        false,
+                        node.attrs.id,
+                        {
+                            refreshLid: false,
+                            phash: node.attrs.phash,
+                            error: 421
+                        }
+                    )
+                }
+            },
+            senderKeyManager: {
+                prepareGroupEncryption: async () => ({
+                    distributionMessage: {},
+                    ciphertext: { ciphertext: new Uint8Array(1) },
+                    keyId: 42
+                }),
+                filterParticipantsNeedingDistribution: async () => [],
+                markSenderKeyDistributed: async () => {
+                    markDistributedCalls += 1
+                }
+            }
+        })
+
+        // First send: gets 421, refreshes once, sees addressingMode still 'lid', does NOT retry.
+        await assert.rejects(
+            () => coordinator.sendMessage(groupJid, { type: 'text', text: 'first' }, { id: 'm1' }),
+            (error: unknown) =>
+                error instanceof MessagePublishNackError &&
+                error.ackId === 'm1' &&
+                error.ack.error === 421
+        )
+        assert.equal(publishCalls, 1)
+        assert.equal(queryCalls, 1)
+        assert.equal(markDistributedCalls, 0)
+
+        // Second send within cooldown: gets 421 and skips redundant metadata query + retry.
+        await assert.rejects(
+            () => coordinator.sendMessage(groupJid, { type: 'text', text: 'second' }, { id: 'm2' }),
+            (error: unknown) =>
+                error instanceof MessagePublishNackError &&
+                error.ackId === 'm2' &&
+                error.ack.error === 421
+        )
+        assert.equal(publishCalls, 2)
+        assert.equal(queryCalls, 1)
+        assert.equal(markDistributedCalls, 0)
+    } finally {
+        await metadata.destroy()
+    }
+})
+
+test('group sender-key 421 with stale addressing mode refreshes once and retries once with new mode', async () => {
+    const groupJid = '120363000000000422@g.us'
+    const metadata = new WaGroupMetadataMemoryStore()
+    let queryCalls = 0
+    const publishedModes: (string | undefined)[] = []
+    const publishedIds: (string | undefined)[] = []
+    const sendersUsed: string[] = []
+    let markDistributedCalls = 0
+    try {
+        await metadata.upsertGroupMetadata({
+            groupJid,
+            participants: ['5511999999999@s.whatsapp.net'],
+            updatedAtMs: Date.now()
+        })
+        const coordinator = createMessageDispatchCoordinator(metadata, {
+            meJid: '5511000000000:1@s.whatsapp.net',
+            meLid: '777777:1@lid',
+            buildMessageContent: async () => ({ message: { conversation: 'migrated group' } }),
+            queryGroupMetadata: async () => {
+                queryCalls += 1
+                return {
+                    participants: ['100@lid'],
+                    addressingMode: 'lid'
+                }
+            },
+            signalStore: { getRegistrationInfo: async () => null },
+            fanoutResolver: {
+                resolveGroupParticipantDeviceJids: async (users: readonly string[]) =>
+                    users.map((jid) => jid)
+            },
+            retryTracker: {
+                track: async (_meta: unknown, publish: () => Promise<unknown>) => publish()
+            },
+            messageClient: {
+                publishNode: async (node: BinaryNode) => {
+                    publishedModes.push(node.attrs.addressing_mode)
+                    publishedIds.push(node.attrs.id)
+                    if (publishedModes.length === 1) {
+                        throw new MessagePublishNackError(
+                            `negative publish ack: tag=ack id=${node.attrs.id} class=message error=421`,
+                            false,
+                            node.attrs.id,
+                            {
+                                refreshLid: false,
+                                error: 421
+                            }
+                        )
+                    }
+                    return {
+                        id: node.attrs.id,
+                        attempts: 1,
+                        ackNode: { tag: 'ack', attrs: { id: node.attrs.id } },
+                        ack: { refreshLid: false }
+                    }
+                }
+            },
+            senderKeyManager: {
+                prepareGroupEncryption: async (_groupId: string, sender: SignalAddress) => {
+                    sendersUsed.push(`${sender.user}@${sender.server}`)
+                    return {
+                        distributionMessage: {},
+                        ciphertext: { ciphertext: new Uint8Array(1) },
+                        keyId: sendersUsed.length
+                    }
+                },
+                filterParticipantsNeedingDistribution: async () => [],
+                markSenderKeyDistributed: async () => {
+                    markDistributedCalls += 1
+                }
+            }
+        })
+
+        const result = await coordinator.sendMessage(
+            groupJid,
+            { type: 'text', text: 'migrated group' },
+            { id: 'm-stale-1' }
+        )
+
+        assert.equal(result.id, 'm-stale-1')
+        assert.equal(queryCalls, 1)
+        assert.deepEqual(publishedModes, ['pn', 'lid'])
+        assert.deepEqual(publishedIds, ['m-stale-1', 'm-stale-1'])
+        assert.deepEqual(sendersUsed, ['5511000000000@s.whatsapp.net', '777777@lid'])
+        assert.equal(markDistributedCalls, 1)
+    } finally {
+        await metadata.destroy()
+    }
+})
+
+test('group sender-key 421 caps retries at one and rethrows original error if refresh fails', async () => {
+    const groupJid = '120363000000000423@g.us'
+    const metadata = new WaGroupMetadataMemoryStore()
+    let failRefresh = false
+    let publishCalls = 0
+    try {
+        await metadata.upsertGroupMetadata({
+            groupJid,
+            participants: ['5511999999999@s.whatsapp.net'],
+            updatedAtMs: Date.now()
+        })
+        const coordinator = createMessageDispatchCoordinator(metadata, {
+            meJid: '5511000000000:1@s.whatsapp.net',
+            meLid: '777777:1@lid',
+            buildMessageContent: async () => ({ message: { conversation: 'retry cap' } }),
+            queryGroupMetadata: async () => {
+                if (failRefresh) {
+                    throw new Error('iq timeout')
+                }
+                return {
+                    participants: ['100@lid'],
+                    addressingMode: 'lid'
+                }
+            },
+            signalStore: { getRegistrationInfo: async () => null },
+            fanoutResolver: {
+                resolveGroupParticipantDeviceJids: async (users: readonly string[]) =>
+                    users.map((jid) => jid)
+            },
+            retryTracker: {
+                track: async (_meta: unknown, publish: () => Promise<unknown>) => publish()
+            },
+            messageClient: {
+                publishNode: async (node: BinaryNode) => {
+                    publishCalls += 1
+                    throw new MessagePublishNackError(
+                        `negative publish ack: tag=ack id=${node.attrs.id} class=message error=421`,
+                        false,
+                        node.attrs.id,
+                        {
+                            refreshLid: false,
+                            addressingMode: 'lid',
+                            error: 421
+                        }
+                    )
+                }
+            },
+            senderKeyManager: {
+                prepareGroupEncryption: async () => ({
+                    distributionMessage: {},
+                    ciphertext: { ciphertext: new Uint8Array(1) },
+                    keyId: 1
+                }),
+                filterParticipantsNeedingDistribution: async () => []
+            }
+        })
+
+        // Retry also draws 421 -> stops after 2 total publishes.
+        await assert.rejects(
+            () => coordinator.sendMessage(groupJid, { type: 'text', text: 'x' }, { id: 'm-cap' }),
+            (error: unknown) => error instanceof MessagePublishNackError && error.ack.error === 421
+        )
+        assert.equal(publishCalls, 2)
+
+        // Reset cache to PN and fail metadata refresh -> rethrows original 421 error without retrying.
+        await metadata.upsertGroupMetadata({
+            groupJid,
+            participants: ['5511999999999@s.whatsapp.net'],
+            updatedAtMs: Date.now()
+        })
+        failRefresh = true
+        publishCalls = 0
+        await assert.rejects(
+            () => coordinator.sendMessage(groupJid, { type: 'text', text: 'y' }, { id: 'm-err' }),
+            (error: unknown) =>
+                error instanceof MessagePublishNackError &&
+                error.ackId === 'm-err' &&
+                error.ack.error === 421
+        )
+        assert.equal(publishCalls, 1)
+    } finally {
+        await metadata.destroy()
+    }
+})
+
+test('group direct 421 skips retry on unchanged mode and preserves nack error when pn receivers do not match refreshed lid group', async () => {
+    const groupJid = '120363000000000424@g.us'
+    const metadata = new WaGroupMetadataMemoryStore()
+    let refreshedMode: 'pn' | 'lid' = 'lid'
+    let refreshedParticipants: readonly string[] = ['100@lid', '777777@lid']
+    let historyReceivers: readonly string[] = ['100@lid']
+    const publishedModes: (string | undefined)[] = []
+    let queryCalls = 0
+    try {
+        await metadata.upsertGroupMetadata({
+            groupJid,
+            participants: ['100@lid', '777777@lid'],
+            updatedAtMs: Date.now()
+        })
+        const coordinator = createMessageDispatchCoordinator(metadata, {
+            meJid: '5511000000000:1@s.whatsapp.net',
+            meLid: '777777:1@lid',
+            buildMessageContent: async () => ({
+                message: {
+                    messageHistoryBundle: {
+                        messageHistoryMetadata: {
+                            historyReceivers: [...historyReceivers]
+                        }
+                    }
+                }
+            }),
+            queryGroupMetadata: async () => {
+                queryCalls += 1
+                return {
+                    participants: refreshedParticipants,
+                    addressingMode: refreshedMode
+                }
+            },
+            signalStore: { getRegistrationInfo: async () => null },
+            fanoutResolver: {
+                resolveGroupParticipantDeviceJids: async (users: readonly string[]) =>
+                    users.map((jid) => jid)
+            },
+            sessionResolver: {
+                ensureSessionsBatch: async (jids: readonly string[]) =>
+                    jids.map((jid) => ({
+                        jid,
+                        address: parseSignalAddressFromJid(jid),
+                        session: {}
+                    }))
+            },
+            signalProtocol: {
+                encryptMessagesBatch: async (requests: readonly unknown[]) =>
+                    requests.map(() => ({ type: 'msg' as const, ciphertext: new Uint8Array([1]) }))
+            },
+            retryTracker: {
+                track: async (_meta: unknown, publish: () => Promise<unknown>) => publish()
+            },
+            messageClient: {
+                publishNode: async (node: BinaryNode) => {
+                    publishedModes.push(node.attrs.addressing_mode)
+                    if (
+                        publishedModes.length === 1 ||
+                        (refreshedMode === 'lid' && node.attrs.addressing_mode === 'pn')
+                    ) {
+                        throw new MessagePublishNackError(
+                            `negative publish ack: tag=ack id=${node.attrs.id} class=message error=421`,
+                            false,
+                            node.attrs.id,
+                            {
+                                refreshLid: false,
+                                error: 421
+                            }
+                        )
+                    }
+                    return {
+                        id: node.attrs.id,
+                        attempts: 1,
+                        ackNode: { tag: 'ack', attrs: { id: node.attrs.id } },
+                        ack: { refreshLid: false }
+                    }
+                }
+            }
+        })
+
+        // Same addressing mode ('lid' -> 'lid'): refreshes once, does not retry.
+        await assert.rejects(
+            () => coordinator.sendMessage(groupJid, { type: 'text', text: 'hist' }, { id: 'gd-1' }),
+            (error: unknown) => error instanceof MessagePublishNackError && error.ack.error === 421
+        )
+        assert.deepEqual(publishedModes, ['lid'])
+        assert.equal(queryCalls, 1)
+
+        // Realistic pn -> lid migration: audience built PN-only historyReceivers, refresh returns LID participants.
+        // Retrying with stale PN receivers would fail intersection; preserve original MessagePublishNackError while cache updates to 'lid'.
+        const migratingGroup = '120363000000000425@g.us'
+        await metadata.upsertGroupMetadata({
+            groupJid: migratingGroup,
+            participants: ['5511999999999@s.whatsapp.net', '5511000000000@s.whatsapp.net'],
+            updatedAtMs: Date.now()
+        })
+        publishedModes.length = 0
+        queryCalls = 0
+        refreshedMode = 'lid'
+        refreshedParticipants = ['100@lid', '777777@lid']
+        historyReceivers = ['5511999999999@s.whatsapp.net']
+
+        await assert.rejects(
+            () =>
+                coordinator.sendMessage(
+                    migratingGroup,
+                    { type: 'text', text: 'hist2' },
+                    { id: 'gd-2' }
+                ),
+            (error: unknown) =>
+                error instanceof MessagePublishNackError &&
+                error.ackId === 'gd-2' &&
+                error.ack.error === 421
+        )
+        assert.deepEqual(publishedModes, ['pn'])
+        assert.equal(queryCalls, 1)
+
+        // Cache was refreshed to 'lid', so the next audience lookup resolves in 'lid' mode.
+        const nextAudience = await coordinator.resolveGroupHistoryAudience(migratingGroup, [
+            '100@lid'
+        ])
+        assert.equal(nextAudience.addressingMode, 'lid')
+        assert.deepEqual(nextAudience.historyReceivers, ['100@lid'])
+    } finally {
+        await metadata.destroy()
+    }
+})
+
+test('resolveGroupHistoryAudience uses explicit cached addressingMode consistently', async () => {
+    const groupJid = '120363000000000426@g.us'
+    const metadata = new WaGroupMetadataMemoryStore()
+    try {
+        const coordinator = createMessageDispatchCoordinator(metadata, {
+            meJid: '5511000000000:1@s.whatsapp.net',
+            meLid: '777777:1@lid',
+            queryGroupMetadata: async () => ({
+                // Explicit server mode 'lid' overrides PN-only participant inference.
+                participants: ['5511999999999@s.whatsapp.net'],
+                addressingMode: 'lid'
+            })
+        })
+
+        const audience = await coordinator.resolveGroupHistoryAudience(groupJid, [
+            '5511999999999@s.whatsapp.net',
+            '777777@lid'
+        ])
+        assert.equal(audience.addressingMode, 'lid')
+        assert.equal(audience.requestedSelf, true)
+        assert.deepEqual(audience.historyReceivers, ['5511999999999@s.whatsapp.net'])
+    } finally {
+        await metadata.destroy()
+    }
+})
+
+test('group sender-key send switches to lid after pn refresh followed by lid add event', async () => {
+    const groupJid = '120363000000000427@g.us'
+    const metadata = new WaGroupMetadataMemoryStore()
+    const publishedModes: (string | undefined)[] = []
+    try {
+        const coordinator = createMessageDispatchCoordinator(metadata, {
+            meJid: '5511000000000:1@s.whatsapp.net',
+            meLid: '777777:1@lid',
+            buildMessageContent: async () => ({ message: { conversation: 'after add' } }),
+            queryGroupMetadata: async () => ({
+                participants: ['5511999999999@s.whatsapp.net'],
+                addressingMode: 'pn'
+            }),
+            signalStore: { getRegistrationInfo: async () => null },
+            fanoutResolver: {
+                resolveGroupParticipantDeviceJids: async (users: readonly string[]) =>
+                    users.map((jid) => jid)
+            },
+            retryTracker: {
+                track: async (_meta: unknown, publish: () => Promise<unknown>) => publish()
+            },
+            messageClient: {
+                publishNode: async (node: BinaryNode) => {
+                    publishedModes.push(node.attrs.addressing_mode)
+                    return {
+                        id: node.attrs.id,
+                        attempts: 1,
+                        ackNode: { tag: 'ack', attrs: { id: node.attrs.id } },
+                        ack: { refreshLid: false }
+                    }
+                }
+            },
+            senderKeyManager: {
+                prepareGroupEncryption: async () => ({
+                    distributionMessage: {},
+                    ciphertext: { ciphertext: new Uint8Array(1) },
+                    keyId: 1
+                }),
+                filterParticipantsNeedingDistribution: async () => [],
+                markSenderKeyDistributed: async () => {}
+            }
+        })
+
+        // Initial send caches explicit 'pn' mode from metadata query.
+        await coordinator.sendMessage(groupJid, { type: 'text', text: 'before' }, { id: 'add-1' })
+        // A group add event introduces a @lid participant, clearing stale 'pn' so LID inference wins.
+        await coordinator.mutateGroupMetadataCacheFromGroupEvent(
+            createGroupEvent({
+                action: 'add',
+                groupJid,
+                participants: ['999999@lid']
+            })
+        )
+        await coordinator.sendMessage(groupJid, { type: 'text', text: 'after' }, { id: 'add-2' })
+
+        assert.deepEqual(publishedModes, ['pn', 'lid'])
+    } finally {
+        await metadata.destroy()
+    }
 })

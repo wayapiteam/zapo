@@ -189,6 +189,56 @@ test('group notification parser handles supported and unsupported actions', () =
     assert.match(parsed.unhandled[0].reason, /not_supported/)
 })
 
+test('group notification parser exposes limit_companion_sharing_enabled in create and standalone actions', () => {
+    const createNode = {
+        tag: 'notification',
+        attrs: {
+            type: WA_NOTIFICATION_TYPES.GROUP,
+            id: '2',
+            from: 'group@g.us',
+            participant: 'owner@lid',
+            t: '20'
+        },
+        content: [
+            {
+                tag: 'create',
+                attrs: {},
+                content: [
+                    {
+                        tag: 'group',
+                        attrs: { id: 'group@g.us', subject: 'ACP2' },
+                        content: [
+                            { tag: 'limit_sharing_enabled', attrs: {} },
+                            { tag: 'limit_companion_sharing_enabled', attrs: {} }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+    const createParsed = parseGroupNotificationEvents(createNode)
+    assert.equal(createParsed.events.length, 1)
+    assert.equal(createParsed.events[0].action, 'create')
+    assert.equal(createParsed.events[0].details?.limitSharingEnabled, true)
+    assert.equal(createParsed.events[0].details?.limitCompanionSharingEnabled, true)
+
+    const standaloneNode = {
+        tag: 'notification',
+        attrs: {
+            type: WA_NOTIFICATION_TYPES.GROUP,
+            id: '3',
+            from: 'group@g.us',
+            t: '21'
+        },
+        content: [{ tag: 'limit_companion_sharing_enabled', attrs: {} }]
+    }
+    const standaloneParsed = parseGroupNotificationEvents(standaloneNode)
+    assert.equal(standaloneParsed.events.length, 1)
+    assert.equal(standaloneParsed.events[0].action, 'limit_companion_sharing_enabled')
+    assert.equal(standaloneParsed.events[0].enabled, true)
+    assert.equal(standaloneParsed.unhandled.length, 0)
+})
+
 test('privacy token parser keeps valid token entries and skips malformed payloads', () => {
     const validTokenBytes = new Uint8Array([1, 2, 3])
     const parsed = parsePrivacyTokenNotification({

@@ -10,21 +10,22 @@ válidos. JSDoc, changelogs, changesets e instruções de publicação fazem par
 
 ## Comportamentos a preservar
 
-| Área           | Contrato do fork                                                                                                                                                               | Proteção principal                                                                 |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| Entrada        | 12 handlers ativos e 4096 aguardando por geração; 4108 chunks wire; budgets separados de 64 MiB para wire/corpos preparados; pré-ready de 2048 frames/16 MiB                   | Testes de WaComms e gates de fila/loopback                                         |
-| Respostas IQ   | Antecipar somente result/error de uma consulta IQ pendente; reutilizar o correlacionador e decodificar uma vez; preservar contagem offline, eventos e receipts/retries         | Correlação, prepared-input, coordenador e loopback com 12 consultas/4096 pendentes |
-| Filtros        | Filtros raw arbitrários mantêm autoridade antes da resolução e desativam a antecipação; ignoreKey exclui IQ antes do predicado do usuário                                      | Testes de filtros/ignoreKey e loopback                                             |
-| Lifecycle      | Pedidos posteriores de disconnect vencem restarts anteriores; revalidar geração após I/O e antes de abrir outro comms; geração antiga não resolve consulta nova                | Testes do connection manager, geração e reconexão                                  |
-| Consultas      | Timeout/rejeição de envio só removem a inscrição original; reutilizar ID não permite que conclusão antiga remova a consulta nova                                               | Query-correlation e loopback com rejeição tardia                                   |
-| Persistência   | Salvar/reler loginCounter nos cinco providers; registros antigos mantêm fallback; migrações preservam chaves e isolamento por sessão                                           | Testes dos providers e gate de upgrade/rollback                                    |
-| Migração MySQL | Retomar coluna de contador já criada e compatível após interrupção; rejeitar coluna incompatível                                                                               | Integração MySQL com falhas de DDL injetadas                                       |
-| Phash          | Buffer expansível do upstream, sem limite por padrão; limite local somente quando explícito                                                                                    | Phash-compatibility e resolução de opções                                          |
-| Proxy TCP      | Dial de literal IPv6 sem colchetes; erro de URL inválida não expõe userinfo                                                                                                    | Testes TCP proxy e CONNECT local                                                   |
-| Pacotes        | Core e SQLite do fork usam identidades/peer do fork; CJS e ESM funcionam sem um segundo core upstream                                                                          | Gates do publisher e dos tarballs                                                  |
-| Transferência  | Export/import SQLite por `session_id` (16 tabelas em `TRANSFER_POLICY`); origem intacta; grava em uma transação; recusa sessão existente sem `overwrite`                       | Unitários de session-transfer e cross-check com SDK + FakeWaServer                 |
-| Logout remoto  | `stream:error` 516 encerra como `device_removed`: um close `isLogout`, credenciais limpas e nenhuma conexão nova até o consumidor chamar `connect()`                           | Unitário do stream control e cross-check stream-errors do fake-server              |
-| Status         | `<status>` de topo nunca fica sem resposta quando traz `id` e `from`: passa pelo pipeline de mensagens ou recebe ack/nack `class="status"`; `ignoreKey` o trata como `message` | Unitários dos coordenadores e cross-checks push/status-broadcast do fake-server    |
+| Área            | Contrato do fork                                                                                                                                                                        | Proteção principal                                                                 |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Entrada         | 12 handlers ativos e 4096 aguardando por geração; 4108 chunks wire; budgets separados de 64 MiB para wire/corpos preparados; pré-ready de 2048 frames/16 MiB                            | Testes de WaComms e gates de fila/loopback                                         |
+| Respostas IQ    | Antecipar somente result/error de uma consulta IQ pendente; reutilizar o correlacionador e decodificar uma vez; preservar contagem offline, eventos e receipts/retries                  | Correlação, prepared-input, coordenador e loopback com 12 consultas/4096 pendentes |
+| Filtros         | Filtros raw arbitrários mantêm autoridade antes da resolução e desativam a antecipação; ignoreKey exclui IQ antes do predicado do usuário                                               | Testes de filtros/ignoreKey e loopback                                             |
+| Lifecycle       | Pedidos posteriores de disconnect vencem restarts anteriores; revalidar geração após I/O e antes de abrir outro comms; geração antiga não resolve consulta nova                         | Testes do connection manager, geração e reconexão                                  |
+| Consultas       | Timeout/rejeição de envio só removem a inscrição original; reutilizar ID não permite que conclusão antiga remova a consulta nova                                                        | Query-correlation e loopback com rejeição tardia                                   |
+| Persistência    | Salvar/reler loginCounter nos cinco providers; registros antigos mantêm fallback; migrações preservam chaves e isolamento por sessão                                                    | Testes dos providers e gate de upgrade/rollback                                    |
+| Migração MySQL  | Retomar coluna de contador já criada e compatível após interrupção; rejeitar coluna incompatível                                                                                        | Integração MySQL com falhas de DDL injetadas                                       |
+| Phash           | Buffer expansível do upstream, sem limite por padrão; limite local somente quando explícito                                                                                             | Phash-compatibility e resolução de opções                                          |
+| Proxy TCP       | Dial de literal IPv6 sem colchetes; erro de URL inválida não expõe userinfo                                                                                                             | Testes TCP proxy e CONNECT local                                                   |
+| Pacotes         | Core e SQLite do fork usam identidades/peer do fork; CJS e ESM funcionam sem um segundo core upstream                                                                                   | Gates do publisher e dos tarballs                                                  |
+| Transferência   | Export/import SQLite por `session_id` (16 tabelas em `TRANSFER_POLICY`); origem intacta; grava em uma transação; recusa sessão existente sem `overwrite`                                | Unitários de session-transfer e cross-check com SDK + FakeWaServer                 |
+| Logout remoto   | `stream:error` 516 encerra como `device_removed`: um close `isLogout`, credenciais limpas e nenhuma conexão nova até o consumidor chamar `connect()`                                    | Unitário do stream control e cross-check stream-errors do fake-server              |
+| Status          | `<status>` de topo nunca fica sem resposta quando traz `id` e `from`: passa pelo pipeline de mensagens ou recebe ack/nack `class="status"`; `ignoreKey` o trata como `message`          | Unitários dos coordenadores e cross-checks push/status-broadcast do fake-server    |
+| Nack 421 / ACP2 | `MessagePublishNackError` expõe `ack`/`ackId`; `421` em grupo faz refresh (com cooldown em mesmo modo), só reenvia 1x se `addressing_mode` mudar e expõe `limitCompanionSharingEnabled` | Unitários do client/coordenadores/cache e validação CJS/ESM em `dist/`             |
 
 Esses pontos orientam a revisão do upgrade; não substituem a comparação completa do diff
 do fork. Há outras customizações, inclusive no envio de mensagens e newsletters, cujos
@@ -63,6 +64,27 @@ quiser parear de novo chama `connect()`. O `stream:error` 515 continua reconecta
 
 Vale para 516 e `device_removed`: o close é emitido antes da limpeza das credenciais, então um
 `connect()` síncrono dentro do listener ainda retoma a sessão antiga.
+
+### Nack 421 em grupos e ACP2 (`limit_companion_sharing_enabled`)
+
+Divergência do upstream: na base 1.11.0 (e ainda em 1.14.0), `WaMessageClient.publishNode` lança
+`MessagePublishNackError` em qualquer `<ack error="...">`, tornando morto o bloco pós-sucesso que
+checa `ack.error === 421` em `WaMessageDispatchCoordinator`. Além disso, em produção o código `421`
+também ocorre quando o grupo tem ACP2 ativo (`<limit_companion_sharing_enabled/>`), caso em que
+reenviar cegamente repete a criptografia/distribuição de SKDM sem sucesso.
+
+No fork:
+
+- `MessagePublishNackError` é exportado com `retryable`, `ackId` e `ack: WaMessageAckMetadata`
+  (mantendo `diagnostics` apenas nos logs).
+- `WaGroupMetadata` e eventos de grupo expõem `limitCompanionSharingEnabled`
+  (`<limit_companion_sharing_enabled/>`).
+- `GroupMetadataCache` guarda `addressingMode` explícito em memória (bounded, sem migração de
+  schema) e invalida a entrada em mutações de participantes.
+- `WaMessageDispatchCoordinator` captura `MessagePublishNackError` (`421`) em envios de grupo,
+  faz refresh de metadata com cooldown de 60 s por grupo após `421` de mesmo modo, e só reenvia
+  (no máximo 1 vez) quando o `addressing_mode` efetivamente muda (e, no caminho `group_direct`,
+  quando ao menos um `historyReceiver` casa com os participantes atualizados).
 
 ### Transferência de sessão
 

@@ -94,6 +94,7 @@ export interface WaGroupMetadata {
     readonly groupSafetyCheck: boolean
     readonly participantLabelEnabled: boolean
     readonly limitSharingEnabled: boolean
+    readonly limitCompanionSharingEnabled: boolean
     readonly evolutionVersion?: number
     readonly memberAddMode?: string
     readonly memberLinkMode?: string
@@ -630,6 +631,7 @@ function parseGroupMetadata(node: BinaryNode): WaGroupMetadata {
         groupSafetyCheck: hasNodeChild(target, 'group_safety_check'),
         participantLabelEnabled: hasNodeChild(target, 'participant_label_enabled'),
         limitSharingEnabled: hasNodeChild(target, 'limit_sharing_enabled'),
+        limitCompanionSharingEnabled: hasNodeChild(target, 'limit_companion_sharing_enabled'),
         evolutionVersion: evolutionVersionNode?.attrs.value
             ? Number(evolutionVersionNode.attrs.value)
             : undefined,

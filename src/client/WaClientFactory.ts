@@ -741,6 +741,7 @@ export function buildWaClientDependencies(input: {
             }
             return {
                 participants: participantJids,
+                addressingMode: metadata.addressingMode,
                 ephemeral: metadata.ephemeral,
                 ephemeralTrigger: metadata.ephemeralTrigger
             }

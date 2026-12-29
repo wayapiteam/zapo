@@ -1144,6 +1144,7 @@ export type WaGroupEventAction =
     | 'is_capi_hosted_group'
     | 'group_safety_check'
     | 'limit_sharing_enabled'
+    | 'limit_companion_sharing_enabled'
     | 'missing_participant_identification'
 
 export interface WaGroupEventParticipant {

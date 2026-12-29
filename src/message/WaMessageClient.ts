@@ -38,13 +38,22 @@ interface WaMessageClientOptions {
     readonly defaultRetryDelayMs?: number
 }
 
-class MessagePublishNackError extends Error {
+export class MessagePublishNackError extends Error {
     public readonly retryable: boolean
+    public readonly ackId: string
+    public readonly ack: WaMessageAckMetadata
 
-    public constructor(message: string, retryable: boolean) {
+    public constructor(
+        message: string,
+        retryable: boolean,
+        ackId: string,
+        ack: WaMessageAckMetadata
+    ) {
         super(message)
         this.name = 'MessagePublishNackError'
         this.retryable = retryable
+        this.ackId = ackId
+        this.ack = ack
     }
 }
 
@@ -293,7 +302,12 @@ export class WaMessageClient {
                         outboundAddressingMode: node.attrs.addressing_mode,
                         ...summarizeOutboundNode(node)
                     }
-                    throw new MessagePublishNackError(message, retryable)
+                    throw new MessagePublishNackError(
+                        message,
+                        retryable,
+                        id,
+                        this.extractAckMetadata(ackNode)
+                    )
                 }
                 if (attempt > 1) {
                     logger.info('message publish acknowledged after retry', {

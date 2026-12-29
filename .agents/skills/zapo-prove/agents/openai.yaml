@@ -1,0 +1,4 @@
+interface:
+    display_name: 'Zapo Prove'
+    short_description: 'Prova independente de contratos do fork por execução'
+    default_prompt: 'Use $zapo-prove para tentar refutar por execução os contratos/invariantes informados, partindo da especificação e sem ler diff, resumo ou testes do autor.'
