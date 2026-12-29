@@ -1,5 +1,25 @@
 # zapo-js
 
+## 1.11.3 (fork)
+
+### Patch Changes
+
+- Fix dead `421` (`STALE_GROUP_ADDRESSING_MODE`) recovery in `WaMessageDispatchCoordinator` without
+  blind retries. `MessagePublishNackError` is now exported with structured `ack` metadata and
+  `ackId` (keeping `diagnostics` in logs only). On a group `421` nack, the dispatcher refreshes
+  group metadata (preserving explicit `addressingMode` in memory and applying a 60 s per-group
+  cooldown after same-mode `421` rejections) and retries at most once only when `addressing_mode`
+  actually changed (and, for group-history direct sends, when at least one receiver matches the
+  refreshed roster, preserving the original `MessagePublishNackError` otherwise). See
+  [fork contracts](docs/fork-maintenance.md).
+- Expose `limitCompanionSharingEnabled` (`<limit_companion_sharing_enabled/>`, ACP2 companion send
+  restriction) on `WaGroupMetadata`, group `create` event details, and the
+  `limit_companion_sharing_enabled` group notification action.
+- **Consumers**: callers can now narrow publish failures with
+  `error instanceof MessagePublishNackError` and inspect `error.ack.error`, `error.ack.phash`,
+  `error.ack.addressingMode`, and `error.ackId`, and check `metadata.limitCompanionSharingEnabled`
+  to avoid repeated sends to ACP2-restricted groups. No store schema migration is required.
+
 ## 1.11.2 (fork)
 
 ### Patch Changes
