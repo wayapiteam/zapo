@@ -2,14 +2,19 @@ import type { WaGroupEvent } from '@client/types'
 import type { Logger } from '@infra/log/types'
 import { PromiseDedup } from '@infra/perf/PromiseDedup'
 import { toUserJid } from '@protocol/jid'
+import type { WaAddressingMode } from '@protocol/message'
 import type {
     WaGroupMetadataSnapshot,
     WaGroupMetadataStore
 } from '@store/contracts/group-metadata.store'
+import { setBoundedMapEntry } from '@util/collections'
 import { toError } from '@util/primitives'
+
+const MAX_CACHED_ADDRESSING_MODES = 4_096
 
 export type GroupMetadataQueryResult = {
     readonly participants: readonly string[]
+    readonly addressingMode?: WaAddressingMode
     readonly ephemeral?: number
     readonly ephemeralTrigger?: number
 }
@@ -23,6 +28,7 @@ export type GroupEphemeralSettings = {
 export type GroupMetadataCache = {
     resolveParticipantUsers(groupJid: string): Promise<readonly string[]>
     refreshParticipantUsers(groupJid: string): Promise<readonly string[]>
+    getAddressingMode(groupJid: string): WaAddressingMode | undefined
     getEphemeral(groupJid: string): Promise<number | null>
     resolveEphemeral(groupJid: string): Promise<number | null>
     /**
@@ -42,6 +48,7 @@ export function createGroupMetadataCache(options: {
     const { groupMetadataStore, queryGroupMetadata, logger } = options
     const dedup = new PromiseDedup()
     const pendingMutations = new Map<string, Promise<void>>()
+    const addressingModeByGroup = new Map<string, WaAddressingMode>()
 
     const sanitizeParticipantUsers = (participants: readonly string[]): readonly string[] => {
         const deduped = new Set<string>()
@@ -83,6 +90,7 @@ export function createGroupMetadataCache(options: {
         groupJid: string,
         participants: readonly string[]
     ): Promise<void> => {
+        addressingModeByGroup.delete(groupJid)
         await groupMetadataStore.upsertGroupMetadata({
             groupJid,
             participants,
@@ -137,6 +145,7 @@ export function createGroupMetadataCache(options: {
             return
         }
         if (nextParticipants.length === 0) {
+            addressingModeByGroup.delete(groupJid)
             await groupMetadataStore.deleteGroupMetadata(groupJid)
             return
         }
@@ -168,6 +177,7 @@ export function createGroupMetadataCache(options: {
             return
         }
         if (nextParticipants.length === 0) {
+            addressingModeByGroup.delete(groupJid)
             await groupMetadataStore.deleteGroupMetadata(groupJid)
             return
         }
@@ -197,6 +207,16 @@ export function createGroupMetadataCache(options: {
         dedup.run(`refresh:${groupJid}`, async () => {
             const queried = await queryGroupMetadata(groupJid)
             const participants = sanitizeParticipantUsers(queried.participants)
+            if (queried.addressingMode) {
+                setBoundedMapEntry(
+                    addressingModeByGroup,
+                    groupJid,
+                    queried.addressingMode,
+                    MAX_CACHED_ADDRESSING_MODES
+                )
+            } else {
+                addressingModeByGroup.delete(groupJid)
+            }
             await groupMetadataStore.upsertGroupMetadata({
                 groupJid,
                 participants,
@@ -206,6 +226,9 @@ export function createGroupMetadataCache(options: {
             })
             return participants
         })
+
+    const getAddressingMode = (groupJid: string): WaAddressingMode | undefined =>
+        addressingModeByGroup.get(groupJid)
 
     const resolveParticipantUsers = (groupJid: string): Promise<readonly string[]> =>
         dedup.run(`resolve:${groupJid}`, async () => {
@@ -250,6 +273,7 @@ export function createGroupMetadataCache(options: {
         }
 
         if (event.action === 'delete') {
+            addressingModeByGroup.delete(groupJid)
             await groupMetadataStore.deleteGroupMetadata(groupJid)
             return
         }
@@ -283,6 +307,7 @@ export function createGroupMetadataCache(options: {
             if (participantUsers.length === 0) {
                 return
             }
+            addressingModeByGroup.delete(groupJid)
             const existing = await groupMetadataStore.getGroupMetadata(groupJid)
             await groupMetadataStore.upsertGroupMetadata({
                 groupJid,
@@ -357,6 +382,7 @@ export function createGroupMetadataCache(options: {
     return {
         resolveParticipantUsers,
         refreshParticipantUsers,
+        getAddressingMode,
         getEphemeral,
         resolveEphemeral,
         resolveEphemeralSettings,

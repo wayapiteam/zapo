@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createNoopLogger, type Logger } from '@infra/log/types'
-import { WaMessageClient } from '@message/WaMessageClient'
+import { MessagePublishNackError, WaMessageClient } from '@message/WaMessageClient'
 import { WA_NACK_REASONS } from '@protocol/constants'
 import type { BinaryNode } from '@transport/types'
 
@@ -135,6 +135,18 @@ test('message publish NACK logs sanitized ack and outbound diagnostics', async (
         publishError = error
     }
 
+    assert.ok(publishError instanceof MessagePublishNackError)
+    assert.equal(publishError.ackId, '3EB08B23023116C13D73FF')
+    assert.equal(publishError.retryable, false)
+    assert.deepEqual(publishError.ack, {
+        t: undefined,
+        sync: undefined,
+        phash: 'server-phash',
+        refreshLid: false,
+        addressingMode: 'lid',
+        count: undefined,
+        error: 420
+    })
     assert.match(publishError?.message ?? '', /error=420/)
     assert.equal(publishError && 'diagnostics' in publishError, false)
     assert.equal(warnings.length, 1)

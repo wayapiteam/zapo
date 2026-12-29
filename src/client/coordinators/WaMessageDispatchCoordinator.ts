@@ -47,7 +47,7 @@ import type {
     WaSendMessageContent,
     WaSendReceiptInput
 } from '@message/types'
-import type { WaMessageClient } from '@message/WaMessageClient'
+import { MessagePublishNackError, type WaMessageClient } from '@message/WaMessageClient'
 import { proto, type Proto } from '@proto'
 import {
     normalizeEphemeralSettingSeconds,
@@ -98,7 +98,11 @@ import {
 import type { BinaryNode } from '@transport/types'
 import { bytesToHex, TEXT_ENCODER } from '@util/bytes'
 import type { ServerClock } from '@util/clock'
+import { setBoundedMapEntry } from '@util/collections'
 import { toError } from '@util/primitives'
+
+const WA_STALE_ADDRESSING_421_COOLDOWN_MS = 60_000
+const WA_MAX_STALE_ADDRESSING_421_COOLDOWN_GROUPS = 4_096
 
 interface WaMessageDispatchCoordinatorOptions {
     readonly logger: Logger
@@ -159,6 +163,7 @@ type GroupAddressingMode = 'pn' | 'lid'
 interface GroupSendRetryContext {
     readonly retried?: boolean
     readonly forceRefreshParticipants?: boolean
+    readonly prefetchedParticipants?: readonly string[]
     readonly forceAddressingMode?: GroupAddressingMode
 }
 
@@ -270,6 +275,7 @@ export class WaMessageDispatchCoordinator {
     private readonly icdcDedup = new PromiseDedup()
     private readonly privacyTokenDedup = new PromiseDedup()
     private readonly distributionDedup = new PromiseDedup()
+    private readonly staleAddressing421CooldownUntil = new Map<string, number>()
 
     public constructor(options: WaMessageDispatchCoordinatorOptions) {
         this.deps = options
@@ -1065,7 +1071,7 @@ export class WaMessageDispatchCoordinator {
     ): Promise<WaGroupHistoryAudience> {
         const participants = await this.deps.groupMetadataCache.resolveParticipantUsers(groupJid)
         const meJid = this.requireCurrentMeJid('shareGroupHistory')
-        const addressingMode = this.resolveGroupAddressingMode(participants, groupJid)
+        const addressingMode = this.resolveEffectiveGroupAddressingMode(groupJid, participants)
         const meUserJid = toUserJid(this.resolveSenderForAddressingMode(addressingMode, meJid))
 
         const pending = new Set<string>()
@@ -1115,12 +1121,16 @@ export class WaMessageDispatchCoordinator {
     ): Promise<WaMessagePublishResult> {
         const { message, plaintext, type, edit, mediatype, sendOptions } = envelope
         const meJid = this.requireCurrentMeJid('sendMessage')
-        const participantUserJids = retryContext.forceRefreshParticipants
-            ? await this.deps.groupMetadataCache.refreshParticipantUsers(groupJid)
-            : await this.deps.groupMetadataCache.resolveParticipantUsers(groupJid)
-        const addressingMode =
-            retryContext.forceAddressingMode ??
-            this.resolveGroupAddressingMode(participantUserJids, groupJid)
+        const participantUserJids = retryContext.prefetchedParticipants
+            ? retryContext.prefetchedParticipants
+            : retryContext.forceRefreshParticipants
+              ? await this.deps.groupMetadataCache.refreshParticipantUsers(groupJid)
+              : await this.deps.groupMetadataCache.resolveParticipantUsers(groupJid)
+        const addressingMode = this.resolveEffectiveGroupAddressingMode(
+            groupJid,
+            participantUserJids,
+            retryContext.forceAddressingMode
+        )
         const senderJid = this.resolveSenderForAddressingMode(addressingMode, meJid)
         const targetUserJids = restrictGroupHistoryTargets(
             message,
@@ -1233,33 +1243,91 @@ export class WaMessageDispatchCoordinator {
             type,
             plaintext
         }
-        const result = await this.deps.retryTracker.track(
-            {
-                messageIdHint: messageNode.attrs.id ?? sendOptions.id,
-                toJid: groupJid,
-                replayPayload,
-                eligibleRequesterDeviceJids: undefined
-            },
-            async () => this.deps.messageClient.publishNode(messageNode, sendOptions)
-        )
-        const ackError = result.ack.error
+        let result: WaMessagePublishResult
+        try {
+            result = await this.deps.retryTracker.track(
+                {
+                    messageIdHint: messageNode.attrs.id ?? sendOptions.id,
+                    toJid: groupJid,
+                    replayPayload,
+                    eligibleRequesterDeviceJids: undefined
+                },
+                async () => this.deps.messageClient.publishNode(messageNode, sendOptions)
+            )
+        } catch (error) {
+            const retryPlan = await this.resolveStaleAddressing421Retry(
+                groupJid,
+                addressingMode,
+                error,
+                retryContext.retried === true,
+                'group_direct'
+            )
+            if (!retryPlan) {
+                throw error
+            }
+            const historyReceivers = resolveGroupHistoryReceivers(message)
+            if (historyReceivers.length > 0) {
+                const refreshedUserSet = new Set<string>()
+                for (let index = 0; index < retryPlan.participants.length; index += 1) {
+                    refreshedUserSet.add(toUserJid(retryPlan.participants[index]))
+                }
+                let hasMatchedReceiver = false
+                for (let index = 0; index < historyReceivers.length; index += 1) {
+                    if (refreshedUserSet.has(toUserJid(historyReceivers[index]))) {
+                        hasMatchedReceiver = true
+                        break
+                    }
+                }
+                if (!hasMatchedReceiver) {
+                    this.deps.logger.debug(
+                        'group direct publish 421: history receivers do not match refreshed participants, skipping retry',
+                        {
+                            id: retryPlan.ackId,
+                            groupJid,
+                            localAddressingMode: addressingMode,
+                            nextAddressingMode: retryPlan.addressingMode
+                        }
+                    )
+                    throw error
+                }
+            }
+            this.deps.logger.warn(
+                'group publish rejected with 421 due to stale addressing mode, retrying',
+                {
+                    id: retryPlan.ackId,
+                    groupJid,
+                    publishPath: 'group_direct',
+                    localAddressingMode: addressingMode,
+                    nextAddressingMode: retryPlan.addressingMode,
+                    serverAddressingMode: retryPlan.serverAddressingMode
+                }
+            )
+            return this.publishGroupDirectMessage(
+                groupJid,
+                {
+                    ...envelope,
+                    sendOptions: { ...sendOptions, id: retryPlan.ackId }
+                },
+                {
+                    retried: true,
+                    prefetchedParticipants: retryPlan.participants,
+                    forceAddressingMode: retryPlan.addressingMode
+                }
+            )
+        }
+        this.staleAddressing421CooldownUntil.delete(groupJid)
         const serverPhash = result.ack.phash
         const serverAddressingMode = result.ack.addressingMode
         const hasPhashMismatch = !!serverPhash
         const hasAddressingMismatch =
             !!serverAddressingMode && serverAddressingMode !== addressingMode
-        const hasAddressingError = ackError === WA_NACK_REASONS.STALE_GROUP_ADDRESSING_MODE
-        if (
-            !retryContext.retried &&
-            (hasPhashMismatch || hasAddressingMismatch || hasAddressingError)
-        ) {
+        if (!retryContext.retried && (hasPhashMismatch || hasAddressingMismatch)) {
             this.deps.logger.warn('group direct publish acknowledged with mismatch metadata', {
                 id: result.id,
                 groupJid,
                 serverPhash,
                 localAddressingMode: addressingMode,
-                serverAddressingMode,
-                ackError
+                serverAddressingMode
             })
             return this.publishGroupDirectMessage(
                 groupJid,
@@ -1351,12 +1419,16 @@ export class WaMessageDispatchCoordinator {
     ): Promise<WaMessagePublishResult> {
         const { message, plaintext, type, edit, mediatype, sendOptions } = envelope
         const meJid = this.requireCurrentMeJid('sendMessage')
-        const participantUserJids = retryContext.forceRefreshParticipants
-            ? await this.deps.groupMetadataCache.refreshParticipantUsers(groupJid)
-            : await this.deps.groupMetadataCache.resolveParticipantUsers(groupJid)
-        const addressingMode =
-            retryContext.forceAddressingMode ??
-            this.resolveGroupAddressingMode(participantUserJids, groupJid)
+        const participantUserJids = retryContext.prefetchedParticipants
+            ? retryContext.prefetchedParticipants
+            : retryContext.forceRefreshParticipants
+              ? await this.deps.groupMetadataCache.refreshParticipantUsers(groupJid)
+              : await this.deps.groupMetadataCache.resolveParticipantUsers(groupJid)
+        const addressingMode = this.resolveEffectiveGroupAddressingMode(
+            groupJid,
+            participantUserJids,
+            retryContext.forceAddressingMode
+        )
         const senderJid = this.resolveSenderForAddressingMode(addressingMode, meJid)
         const sender = parseSignalAddressFromJid(senderJid)
         const {
@@ -1442,9 +1514,11 @@ export class WaMessageDispatchCoordinator {
             senderKeyDistributionMessageCount: distributionMessageCount,
             senderKeyDistributionPreKeyCount: distributionPreKeyCount,
             senderKeyIdHex: senderKeyId.toString(16),
-            groupParticipantSource: retryContext.forceRefreshParticipants
-                ? 'refresh'
-                : 'cache_or_fetch',
+            groupParticipantSource:
+                retryContext.forceRefreshParticipants ||
+                retryContext.prefetchedParticipants !== undefined
+                    ? 'refresh'
+                    : 'cache_or_fetch',
             groupPublishRetried: retryContext.retried === true,
             forcedAddressingMode: retryContext.forceAddressingMode,
             deviceIdentityAttached: shouldAttachDeviceIdentity || botSidecar?.encType === 'pkmsg',
@@ -1461,15 +1535,53 @@ export class WaMessageDispatchCoordinator {
             type,
             plaintext
         }
-        const result = await this.deps.retryTracker.track(
-            {
-                messageIdHint: messageNode.attrs.id ?? sendOptions.id,
-                toJid: groupJid,
-                replayPayload,
-                eligibleRequesterDeviceJids: undefined
-            },
-            async () => this.deps.messageClient.publishNode(messageNode, publishOptions)
-        )
+        let result: WaMessagePublishResult
+        try {
+            result = await this.deps.retryTracker.track(
+                {
+                    messageIdHint: messageNode.attrs.id ?? sendOptions.id,
+                    toJid: groupJid,
+                    replayPayload,
+                    eligibleRequesterDeviceJids: undefined
+                },
+                async () => this.deps.messageClient.publishNode(messageNode, publishOptions)
+            )
+        } catch (error) {
+            const retryPlan = await this.resolveStaleAddressing421Retry(
+                groupJid,
+                addressingMode,
+                error,
+                retryContext.retried === true,
+                'group_sender_key'
+            )
+            if (!retryPlan) {
+                throw error
+            }
+            this.deps.logger.warn(
+                'group publish rejected with 421 due to stale addressing mode, retrying',
+                {
+                    id: retryPlan.ackId,
+                    groupJid,
+                    publishPath: 'group_sender_key',
+                    localAddressingMode: addressingMode,
+                    nextAddressingMode: retryPlan.addressingMode,
+                    serverAddressingMode: retryPlan.serverAddressingMode
+                }
+            )
+            return this.publishGroupSenderKeyMessage(
+                groupJid,
+                {
+                    ...envelope,
+                    sendOptions: { ...sendOptions, id: retryPlan.ackId }
+                },
+                {
+                    retried: true,
+                    prefetchedParticipants: retryPlan.participants,
+                    forceAddressingMode: retryPlan.addressingMode
+                }
+            )
+        }
+        this.staleAddressing421CooldownUntil.delete(groupJid)
         const distributedAddresses = new Array<SignalAddress>(distributionParticipants.length)
         for (let index = 0; index < distributionParticipants.length; index += 1) {
             distributedAddresses[index] = distributionParticipants[index].address
@@ -1487,25 +1599,19 @@ export class WaMessageDispatchCoordinator {
                 message: toError(error).message
             })
         }
-        const ackError = result.ack.error
         const serverPhash = result.ack.phash
         const serverAddressingMode = result.ack.addressingMode
         const hasPhashMismatch = !!serverPhash && serverPhash !== localPhash
         const hasAddressingMismatch =
             !!serverAddressingMode && serverAddressingMode !== addressingMode
-        const hasAddressingError = ackError === WA_NACK_REASONS.STALE_GROUP_ADDRESSING_MODE
-        if (
-            !retryContext.retried &&
-            (hasPhashMismatch || hasAddressingMismatch || hasAddressingError)
-        ) {
+        if (!retryContext.retried && (hasPhashMismatch || hasAddressingMismatch)) {
             this.deps.logger.warn('group message publish acknowledged with mismatch metadata', {
                 id: result.id,
                 groupJid,
                 localPhash,
                 serverPhash,
                 localAddressingMode: addressingMode,
-                serverAddressingMode,
-                ackError
+                serverAddressingMode
             })
             return this.publishGroupSenderKeyMessage(
                 groupJid,
@@ -1521,6 +1627,112 @@ export class WaMessageDispatchCoordinator {
             )
         }
         return result
+    }
+
+    private resolveEffectiveGroupAddressingMode(
+        groupJid: string,
+        participantUserJids: readonly string[],
+        forcedAddressingMode?: GroupAddressingMode
+    ): GroupAddressingMode {
+        return (
+            forcedAddressingMode ??
+            this.deps.groupMetadataCache.getAddressingMode(groupJid) ??
+            this.resolveGroupAddressingMode(participantUserJids, groupJid)
+        )
+    }
+
+    private async resolveStaleAddressing421Retry(
+        groupJid: string,
+        localAddressingMode: GroupAddressingMode,
+        error: unknown,
+        retried: boolean,
+        publishPath: 'group_sender_key' | 'group_direct'
+    ): Promise<{
+        readonly ackId: string
+        readonly participants: readonly string[]
+        readonly addressingMode: GroupAddressingMode
+        readonly serverAddressingMode: GroupAddressingMode | undefined
+    } | null> {
+        if (
+            retried ||
+            !(error instanceof MessagePublishNackError) ||
+            error.ack.error !== WA_NACK_REASONS.STALE_GROUP_ADDRESSING_MODE
+        ) {
+            return null
+        }
+
+        const serverAddressingMode = error.ack.addressingMode
+        const hasExplicitAddressingMismatch =
+            serverAddressingMode !== undefined && serverAddressingMode !== localAddressingMode
+        const nowMs = Date.now()
+        const cooldownUntil = this.staleAddressing421CooldownUntil.get(groupJid)
+        if (
+            !hasExplicitAddressingMismatch &&
+            cooldownUntil !== undefined &&
+            cooldownUntil > nowMs
+        ) {
+            this.deps.logger.debug(
+                'group publish 421 within refresh cooldown, skipping metadata refresh and retry',
+                {
+                    id: error.ackId,
+                    groupJid,
+                    publishPath,
+                    localAddressingMode,
+                    serverAddressingMode,
+                    serverPhash: error.ack.phash,
+                    cooldownRemainingMs: cooldownUntil - nowMs
+                }
+            )
+            return null
+        }
+
+        let refreshedParticipants: readonly string[]
+        try {
+            refreshedParticipants =
+                await this.deps.groupMetadataCache.refreshParticipantUsers(groupJid)
+        } catch (refreshError) {
+            this.deps.logger.warn('group metadata refresh after 421 failed', {
+                id: error.ackId,
+                groupJid,
+                publishPath,
+                message: toError(refreshError).message
+            })
+            return null
+        }
+
+        const nextAddressingMode = this.resolveEffectiveGroupAddressingMode(
+            groupJid,
+            refreshedParticipants,
+            serverAddressingMode
+        )
+        if (nextAddressingMode === localAddressingMode) {
+            setBoundedMapEntry(
+                this.staleAddressing421CooldownUntil,
+                groupJid,
+                Date.now() + WA_STALE_ADDRESSING_421_COOLDOWN_MS,
+                WA_MAX_STALE_ADDRESSING_421_COOLDOWN_GROUPS
+            )
+            this.deps.logger.debug(
+                'group publish 421 with unchanged addressing mode, skipping retry',
+                {
+                    id: error.ackId,
+                    groupJid,
+                    publishPath,
+                    localAddressingMode,
+                    serverAddressingMode,
+                    serverPhash: error.ack.phash
+                }
+            )
+            return null
+        }
+
+        this.staleAddressing421CooldownUntil.delete(groupJid)
+        return {
+            ackId: error.ackId,
+            participants: refreshedParticipants,
+            addressingMode: nextAddressingMode,
+            serverAddressingMode
+        }
     }
 
     private resolveGroupAddressingMode(

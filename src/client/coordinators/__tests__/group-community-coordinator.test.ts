@@ -539,10 +539,40 @@ test('queryGroupMetadata extracts the extended field set', async () => {
     assert.equal(meta.evolutionVersion, 7)
     assert.equal(meta.memberAddMode, 'admin_add')
     assert.equal(meta.memberShareGroupHistoryMode, 'all_member_share')
+    assert.equal(meta.limitSharingEnabled, false)
+    assert.equal(meta.limitCompanionSharingEnabled, false)
     assert.equal(meta.participants.length, 1)
     assert.equal(meta.participants[0].phoneNumber, '5511999999999@s.whatsapp.net')
     assert.equal(meta.participants[0].displayName, 'Alice')
     assert.equal(meta.participants[0].isAdmin, true)
+})
+
+test('queryGroupMetadata exposes limitSharingEnabled and limitCompanionSharingEnabled', async () => {
+    const groupResponse: BinaryNode = {
+        tag: 'iq',
+        attrs: { type: 'result', id: '2' },
+        content: [
+            {
+                tag: 'group',
+                attrs: {
+                    id: '120363999@g.us',
+                    subject: 'ACP2 Group',
+                    addressing_mode: 'lid'
+                },
+                content: [
+                    { tag: 'limit_sharing_enabled', attrs: {} },
+                    { tag: 'limit_companion_sharing_enabled', attrs: {} }
+                ]
+            }
+        ]
+    }
+    const mock = createMockQuery([groupResponse])
+    const coordinator = createGroupCoordinator({ queryWithContext: mock.queryWithContext })
+
+    const meta = await coordinator.queryGroupMetadata('120363999@g.us')
+
+    assert.equal(meta.limitSharingEnabled, true)
+    assert.equal(meta.limitCompanionSharingEnabled, true)
 })
 
 test('queryMembershipApprovalRequests parses pending requests', async () => {

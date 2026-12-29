@@ -235,6 +235,7 @@ export type {
     WaSendStatusInput,
     WaStatusCoordinator
 } from '@client/coordinators/WaStatusCoordinator'
+export { MessagePublishNackError } from '@message/WaMessageClient'
 export type {
     WaEncryptedMessageInput,
     WaMessageAckMetadata,

@@ -373,6 +373,85 @@ test('group metadata cache create event preserves cached ephemeral', async () =>
     }
 })
 
+test('group metadata cache tracks addressingMode across refresh and clears it on participant mutations', async () => {
+    const groupMetadataStore = new WaGroupMetadataMemoryStore(60_000)
+    let nextAddressingMode: 'pn' | 'lid' | undefined = 'pn'
+    try {
+        const cache = createGroupMetadataCache({
+            groupMetadataStore,
+            queryGroupMetadata: async () => ({
+                participants: ['551100000000@s.whatsapp.net'],
+                addressingMode: nextAddressingMode,
+                ephemeral: 86_400
+            }),
+            logger: createNoopLogger()
+        })
+
+        assert.equal(cache.getAddressingMode('120@g.us'), undefined)
+
+        await cache.refreshParticipantUsers('120@g.us')
+        assert.equal(cache.getAddressingMode('120@g.us'), 'pn')
+
+        // Ephemeral-only update leaves cached addressingMode intact.
+        await cache.mutateFromGroupEvent({
+            rawNode: { tag: 'notification', attrs: {} },
+            rawActionNode: { tag: 'ephemeral', attrs: {} },
+            action: 'ephemeral',
+            groupJid: '120@g.us',
+            expirationSeconds: 604_800
+        })
+        assert.equal(cache.getAddressingMode('120@g.us'), 'pn')
+
+        // Adding a @lid participant invalidates the cached 'pn' mode so LID inference takes over.
+        await cache.mutateFromGroupEvent({
+            rawNode: { tag: 'notification', attrs: {} },
+            rawActionNode: { tag: 'add', attrs: {} },
+            action: 'add',
+            groupJid: '120@g.us',
+            participants: [{ jid: '999999@lid' }]
+        })
+        assert.equal(cache.getAddressingMode('120@g.us'), undefined)
+
+        // Refreshing again captures updated explicit mode; modify also clears it.
+        nextAddressingMode = 'lid'
+        await cache.refreshParticipantUsers('120@g.us')
+        assert.equal(cache.getAddressingMode('120@g.us'), 'lid')
+
+        await cache.mutateFromGroupEvent({
+            rawNode: { tag: 'notification', attrs: {} },
+            rawActionNode: { tag: 'modify', attrs: {} },
+            action: 'modify',
+            groupJid: '120@g.us',
+            authorJid: '551100000000@s.whatsapp.net',
+            participants: [{ jid: '888888@lid' }]
+        })
+        assert.equal(cache.getAddressingMode('120@g.us'), undefined)
+
+        // Refreshing with undefined addressingMode clears any prior value.
+        nextAddressingMode = 'lid'
+        await cache.refreshParticipantUsers('120@g.us')
+        assert.equal(cache.getAddressingMode('120@g.us'), 'lid')
+
+        nextAddressingMode = undefined
+        await cache.refreshParticipantUsers('120@g.us')
+        assert.equal(cache.getAddressingMode('120@g.us'), undefined)
+
+        // Delete event clears cached addressingMode.
+        nextAddressingMode = 'lid'
+        await cache.refreshParticipantUsers('120@g.us')
+        assert.equal(cache.getAddressingMode('120@g.us'), 'lid')
+        await cache.mutateFromGroupEvent({
+            rawNode: { tag: 'notification', attrs: {} },
+            rawActionNode: { tag: 'delete', attrs: {} },
+            action: 'delete',
+            groupJid: '120@g.us'
+        })
+        assert.equal(cache.getAddressingMode('120@g.us'), undefined)
+    } finally {
+        await groupMetadataStore.destroy()
+    }
+})
+
 test('app-state sync key protocol requests keys from peer devices and dedupes key ids', async () => {
     const published: { readonly to: string; readonly protocolType?: number | null }[] = []
 

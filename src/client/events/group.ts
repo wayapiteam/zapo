@@ -172,6 +172,11 @@ function parseCreateGroupAction(
             limitSharingEnabled:
                 findNodeChild(groupNode, WA_GROUP_NOTIFICATION_TAGS.LIMIT_SHARING_ENABLED) !==
                 undefined,
+            limitCompanionSharingEnabled:
+                findNodeChild(
+                    groupNode,
+                    WA_GROUP_NOTIFICATION_TAGS.LIMIT_COMPANION_SHARING_ENABLED
+                ) !== undefined,
             size: parseOptionalInt(groupNode.attrs.size),
             ephemeralDuration: parseOptionalInt(
                 findNodeChild(groupNode, WA_NODE_TAGS.EPHEMERAL)?.attrs.expiration
@@ -427,6 +432,8 @@ function parseGroupActionNode(
             return { ...baseEvent, action: 'group_safety_check', enabled: true }
         case WA_GROUP_NOTIFICATION_TAGS.LIMIT_SHARING_ENABLED:
             return { ...baseEvent, action: 'limit_sharing_enabled', enabled: true }
+        case WA_GROUP_NOTIFICATION_TAGS.LIMIT_COMPANION_SHARING_ENABLED:
+            return { ...baseEvent, action: 'limit_companion_sharing_enabled', enabled: true }
         case WA_GROUP_NOTIFICATION_TAGS.MISSING_PARTICIPANT_IDENTIFICATION:
             return { ...baseEvent, action: 'missing_participant_identification' }
         default:
