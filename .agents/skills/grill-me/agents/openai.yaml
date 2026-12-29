@@ -1,0 +1,5 @@
+interface:
+    display_name: 'Grill Me'
+    short_description: 'Atalho de entrevista para afiar um plano (usa grilling)'
+policy:
+    allow_implicit_invocation: false

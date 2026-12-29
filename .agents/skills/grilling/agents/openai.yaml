@@ -1,0 +1,3 @@
+interface:
+    display_name: 'Grilling'
+    short_description: 'Entrevista estruturada para alinhar decisões antes do código'
